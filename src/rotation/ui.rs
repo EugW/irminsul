@@ -1,12 +1,15 @@
-//! The damage meter's window: who dealt how much in a fight and with what, the hits as they
-//! land, and the recording to take to a calculator.
+//! The damage meter's window: who dealt how much and with what, the hits as they land, and the
+//! recording to take to a calculator.
+//!
+//! It shows everything recorded since it was last cleared. Where a fight starts and ends is
+//! the player's to say, with the record and clear buttons: a pause in the hits is as often a
+//! part of the fight as the end of it.
 //!
 //! It is a window of its own rather than part of the main one, which is small and fixed in
 //! size, so it can sit beside the game or on another screen while playing.
 
 use std::collections::HashSet;
 use std::fs;
-use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -19,7 +22,7 @@ use egui_extras::{Column, TableBuilder};
 use egui_file_dialog::FileDialog;
 use egui_material_icons::icons;
 
-use super::meter::{self, CharacterTotal, Row, RowKind, Summary};
+use super::meter::{CharacterTotal, Row, RowKind, Summary};
 use super::{Recorder, recorder};
 
 /// How often the window redraws while open, so new hits appear without input.
@@ -37,28 +40,15 @@ const BAR_COLORS: [Color32; 5] = [
     Color32::from_rgb(0x7a, 0x7f, 0x8a),
 ];
 
-/// Which of the recorded fights the window shows.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Shown {
-    /// The one going on, or the last one.
-    #[default]
-    Latest,
-    All,
-    Fight(usize),
-}
-
 #[derive(Default)]
 pub struct RotationUi {
     open: bool,
     always_on_top: bool,
     /// Only the characters' bars: for keeping an eye on while playing.
     compact: bool,
-    shown: Shown,
     /// The characters whose kinds of hits are listed.
     expanded: HashSet<String>,
     save_dialog: Option<FileDialog>,
-    /// The rows a save asked for is of, by the time its dialog closes.
-    save_range: Option<Range<usize>>,
     /// What the last copy or save came to, and when.
     notice: Option<(Instant, String)>,
 }
@@ -103,7 +93,7 @@ impl RotationUi {
                     ui.label(RichText::new("Damage Meter").size(18.));
                     ui.label(icons::ICON_HELP).on_hover_text(
                         "Shows the damage your team deals while the capture runs, and records \
-                         fights as rotations for a damage calculator.",
+                         it as a rotation for a damage calculator.",
                     );
                 },
                 |ui| {
@@ -170,42 +160,8 @@ impl RotationUi {
         }
     }
 
-    /// The rows of the fight that is shown, and what the choice of fights reads.
-    fn shown_range(&mut self, rows: &[Row]) -> (Range<usize>, Vec<(Shown, String)>) {
-        let fights = meter::fights(rows);
-        let mut choices = vec![(Shown::Latest, "Latest fight".to_owned())];
-        if fights.len() > 1 {
-            choices.push((Shown::All, format!("All {} fights", fights.len())));
-            for (index, fight) in fights.iter().enumerate() {
-                let summary = Summary::of(&rows[fight.clone()]);
-                let text = format!(
-                    "Fight {} - {:.0} s - {}",
-                    index + 1,
-                    summary.seconds,
-                    short(summary.damage)
-                );
-                choices.push((Shown::Fight(index), text));
-            }
-        }
-
-        // A fight that is gone (cleared) is not shown.
-        if matches!(self.shown, Shown::Fight(index) if index >= fights.len()) {
-            self.shown = Shown::Latest;
-        }
-        let range = match self.shown {
-            Shown::All => 0..rows.len(),
-            Shown::Latest => fights.last().cloned().unwrap_or(0..rows.len()),
-            Shown::Fight(index) => fights[index].clone(),
-        };
-        (range, choices)
-    }
-
     fn contents(&mut self, ui: &mut egui::Ui, recorder: &mut Recorder) {
-        let (range, choices) = self.shown_range(recorder.rows());
-        self.toolbar(ui, recorder, &range);
-        // A button of the toolbar can have cleared the recording.
-        let count = recorder.rows().len();
-        let range = range.start.min(count)..range.end.min(count);
+        self.toolbar(ui, recorder);
 
         let lost_packets = recorder.lost_packets();
         let status = format!(
@@ -218,25 +174,12 @@ impl RotationUi {
             recorder.game_version(),
             recorder.data_serial()
         );
-        let rows = &recorder.rows()[range];
+        let rows = recorder.rows();
         let summary = Summary::of(rows);
 
         if !self.compact {
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(status);
-                let selected = choices
-                    .iter()
-                    .find(|(shown, _)| *shown == self.shown)
-                    .map_or("", |(_, text)| text.as_str());
-                egui::ComboBox::from_id_salt("rotation_fight")
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        for (shown, text) in &choices {
-                            ui.selectable_value(&mut self.shown, *shown, text);
-                        }
-                    });
-            });
+            ui.label(status);
             if lost_packets > 0 {
                 ui.colored_label(
                     WARNING_COLOR,
@@ -333,7 +276,7 @@ impl RotationUi {
             });
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui, recorder: &mut Recorder, range: &Range<usize>) {
+    fn toolbar(&mut self, ui: &mut egui::Ui, recorder: &mut Recorder) {
         ui.horizontal(|ui| {
             let recording = recorder.is_recording();
             let (icon, hint) = if recording {
@@ -346,31 +289,26 @@ impl RotationUi {
             }
             if ui
                 .button(icons::ICON_DELETE)
-                .on_hover_text("Clear the recorded fights")
+                .on_hover_text("Clear what was recorded")
                 .clicked()
             {
                 recorder.clear();
-                self.shown = Shown::Latest;
             }
 
             ui.separator();
-            let count = recorder.rows().len();
-            let range = range.start.min(count)..range.end.min(count);
-            let has_hits = recorder.rows()[range.clone()]
-                .iter()
-                .any(|row| row.kind == RowKind::Hit);
+            let has_hits = recorder.rows().iter().any(|row| row.kind == RowKind::Hit);
             ui.add_enabled_ui(has_hits, |ui| {
                 if ui
                     .button(icons::ICON_CONTENT_PASTE_GO)
-                    .on_hover_text("Copy the fight shown, as a rotation for a calculator")
+                    .on_hover_text("Copy the recording, as a rotation for a calculator")
                     .clicked()
                 {
-                    ui.ctx().copy_text(recorder.export(Some(range.clone())));
+                    ui.ctx().copy_text(recorder.export());
                     self.notify("Copied to the clipboard".to_owned());
                 }
                 if ui
                     .button(icons::ICON_DOWNLOAD)
-                    .on_hover_text("Save the fight shown to a file")
+                    .on_hover_text("Save the recording to a file")
                     .clicked()
                 {
                     let name = format!("rotation_{}.json", Local::now().format("%Y-%m-%d_%H-%M"));
@@ -379,7 +317,6 @@ impl RotationUi {
                         .default_file_name(&name);
                     dialog.save_file();
                     self.save_dialog = Some(dialog);
-                    self.save_range = Some(range.clone());
                 }
             });
 
@@ -409,8 +346,7 @@ impl RotationUi {
     }
 
     fn save(&mut self, path: PathBuf) {
-        let range = self.save_range.take();
-        let Some(json) = recorder().as_mut().map(|recorder| recorder.export(range)) else {
+        let Some(json) = recorder().as_mut().map(|recorder| recorder.export()) else {
             return;
         };
         match fs::write(&path, json) {
@@ -539,7 +475,7 @@ mod tests {
         })
     }
 
-    /// Two fights: Zibai and Linnea, then Zibai alone a minute later.
+    /// Zibai and Linnea hitting over two and a half seconds.
     fn played() -> Recorder {
         let mut recorder = Recorder::new().unwrap();
         feed(&mut recorder, 0.0, cast(ZIBAI_ENTITY, 11261));
@@ -547,7 +483,6 @@ mod tests {
         feed(&mut recorder, 1.0, normal(ZIBAI_ENTITY, 1000.0));
         feed(&mut recorder, 2.0, normal(LINNEA_ENTITY, 500.0));
         feed(&mut recorder, 3.5, normal(ZIBAI_ENTITY, 2500.0));
-        feed(&mut recorder, 60.0, normal(ZIBAI_ENTITY, 700.0));
         recorder
     }
 
@@ -578,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn the_window_shows_the_latest_fight_by_character() {
+    fn the_window_shows_what_was_recorded_by_character() {
         let mut recorder = played();
         recorder.set_lost_packets(3);
         let mut window = RotationUi::default();
@@ -589,48 +524,43 @@ mod tests {
             &[
                 "Recording - game 7.2",
                 "The capture missed 3 packets",
-                "Latest fight",
-                // The latest fight is the one hit a minute later.
-                "700 damage",
-                "1 hits",
-                "Zibai   700   100.0%   700 dps   crit 100%",
-                "1-Hit DMG",
-            ],
-        );
-        assert!(!text.contains("Linnea"), "{text}");
-    }
-
-    #[test]
-    fn another_fight_or_all_of_them_can_be_shown_with_each_characters_kinds_of_hits() {
-        let mut recorder = played();
-        let mut window = RotationUi {
-            shown: Shown::Fight(0),
-            ..RotationUi::default()
-        };
-        window.expanded.insert("Zibai".to_owned());
-        let text = window_text(&mut window, &mut recorder);
-        assert_shows(
-            &text,
-            &[
                 "4,000 damage",
                 "1,600 dps",
                 "2.5 s",
                 "3 hits",
                 "Zibai   3.5k   87.5%   1.4k dps   crit 100%",
                 "Linnea   500   12.5%   200 dps   crit 100%",
-                // Zibai's kinds of hits: one, with its highest hit.
-                "Highest",
-                "3,500",
-                "2,500",
                 // The hits themselves.
+                "1-Hit DMG",
                 "0.00",
                 "2.50",
             ],
         );
+        // A character's kinds of hits are listed when asked for.
+        assert!(!text.contains("Highest"), "{text}");
+    }
 
-        window.shown = Shown::All;
+    #[test]
+    fn a_pause_in_the_fighting_is_part_of_what_was_recorded() {
+        // A minute without a hit, as a boss going out of reach makes: it is one recording
+        // until it is cleared.
+        let mut recorder = played();
+        feed(&mut recorder, 63.5, normal(ZIBAI_ENTITY, 700.0));
+        let mut window = RotationUi::default();
         let text = window_text(&mut window, &mut recorder);
-        assert_shows(&text, &["4,700 damage", "4 hits", "All 2 fights"]);
+
+        assert_shows(&text, &["4,700 damage", "62.5 s", "4 hits"]);
+    }
+
+    #[test]
+    fn a_characters_kinds_of_hits_are_listed_when_it_is_expanded() {
+        let mut recorder = played();
+        let mut window = RotationUi::default();
+        window.expanded.insert("Zibai".to_owned());
+        let text = window_text(&mut window, &mut recorder);
+
+        // One kind, with its number of hits, its damage and its highest hit.
+        assert_shows(&text, &["Highest", "3,500", "2,500", "100.0%"]);
     }
 
     #[test]
@@ -638,7 +568,6 @@ mod tests {
         let mut recorder = played();
         let mut window = RotationUi {
             compact: true,
-            shown: Shown::Fight(0),
             ..RotationUi::default()
         };
         window.expanded.insert("Zibai".to_owned());
@@ -648,19 +577,6 @@ mod tests {
         for hidden in ["Recording", "Highest", "Element"] {
             assert!(!text.contains(hidden), "{hidden:?} is in:\n{text}");
         }
-    }
-
-    #[test]
-    fn a_fight_that_was_cleared_is_no_longer_the_one_shown() {
-        let mut recorder = played();
-        let mut window = RotationUi {
-            shown: Shown::Fight(1),
-            ..RotationUi::default()
-        };
-        recorder.clear();
-        let text = window_text(&mut window, &mut recorder);
-        assert_shows(&text, &["No hits yet"]);
-        assert_eq!(window.shown, Shown::Latest);
     }
 
     #[test]

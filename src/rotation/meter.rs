@@ -6,16 +6,12 @@
 //! a name, never a number.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 
 use super::events::{AvatarFacts, Event, Origin, Scene, Seen};
 use super::table::{Attack, HitTable};
 
 /// Gadget types whose abilities turned out not to be numbered from 1 are tried up to here.
 const MAX_GADGET_SHIFT: usize = 2;
-
-/// A fight is over when nothing has hit for this long, in seconds.
-pub const FIGHT_GAP: f64 = 10.0;
 
 /// What players call the damage of a reaction, by the game's attack tag for it.
 fn reaction_name(tag: &str) -> Option<&'static str> {
@@ -450,32 +446,6 @@ impl Summary {
     }
 }
 
-/// The rows split into fights: a fight is over when nothing has hit for `FIGHT_GAP`. What is
-/// cast before a fight's first hit belongs to that fight.
-pub fn fights(rows: &[Row]) -> Vec<Range<usize>> {
-    let mut fights: Vec<Range<usize>> = Vec::new();
-    let mut last_hit: Option<f64> = None;
-
-    for (index, row) in rows.iter().enumerate() {
-        if row.kind != RowKind::Hit {
-            continue;
-        }
-        match (fights.last_mut(), last_hit) {
-            (Some(fight), Some(last)) if row.t - last <= FIGHT_GAP => fight.end = index + 1,
-            (previous, _) => {
-                let start = previous.map_or(0, |fight| fight.end);
-                fights.push(start..index + 1);
-            }
-        }
-        last_hit = Some(row.t);
-    }
-    // What is cast after the last hit is the last fight's too.
-    if let Some(fight) = fights.last_mut() {
-        fight.end = rows.len();
-    }
-    fights
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,21 +534,5 @@ mod tests {
         // One hit has no duration: it is not an infinite rate.
         let one = Summary::of(&[hit(7.0, "A", "Skill", 500.0, false)]);
         assert_eq!((one.seconds, one.dps()), (0.0, 500.0));
-    }
-
-    #[test]
-    fn a_fight_ends_when_nothing_has_hit_for_a_while() {
-        let rows = [
-            cast(0.0),
-            hit(1.0, "A", "Skill", 1.0, false),
-            hit(1.0 + FIGHT_GAP, "A", "Skill", 1.0, false),
-            cast(12.0),
-            // Cast before the next fight's first hit: that fight's.
-            cast(40.0),
-            hit(41.0, "A", "Skill", 1.0, false),
-            cast(42.0),
-        ];
-        assert_eq!(fights(&rows), [0..3, 3..7]);
-        assert!(fights(&[cast(0.0)]).is_empty());
     }
 }

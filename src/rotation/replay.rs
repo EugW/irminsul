@@ -135,7 +135,7 @@ fn replay(file: &[u8]) -> Replayed {
 
     Replayed {
         rows: recorder.rows().to_vec(),
-        export: recorder.export(None),
+        export: recorder.export(),
         lost: conditioner.lost_packets(),
         avatars,
         items,

@@ -1,7 +1,6 @@
 //! Keeps the events of the fights played, names them for the meter, and writes recordings.
 
 use std::collections::HashSet;
-use std::ops::Range;
 
 use anyhow::Result;
 use serde::Serialize;
@@ -172,24 +171,20 @@ impl Recorder {
         &self.rows
     }
 
-    /// The recording, or the part of it the rows of `range` are, as a `gi-rotation` file.
+    /// The recording as a `gi-rotation` file.
     ///
     /// The file says of every hit only what the game said: who dealt it, for how much, and
     /// what it named as its source. Which talent that is, is for the reader to work out from
     /// game data, so a file stays good when that data is corrected. The names the meter gave
     /// (`who`, `what`) are in it as notes for people. Times count from the first event.
-    pub fn export(&mut self, range: Option<Range<usize>>) -> String {
+    pub fn export(&mut self) -> String {
         self.refresh();
-        let range = range.unwrap_or(0..self.events.len());
-        let range = range.start.min(self.events.len())..range.end.min(self.events.len());
-        let origin = self.events[range.clone()]
-            .first()
-            .map_or(0.0, |event| event.0);
+        let origin = self.events.first().map_or(0.0, |event| event.0);
         let seconds = |t: f64| ((t - origin) * 1000.0).round() / 1000.0;
 
         let mut entities: HashSet<u64> = HashSet::new();
-        let mut events = Vec::with_capacity(range.len());
-        for index in range {
+        let mut events = Vec::with_capacity(self.events.len());
+        for index in 0..self.events.len() {
             let (t, event) = &self.events[index];
             let (seen, row) = (&self.seen[index], &self.rows[index]);
             entities.insert(seen.who);
@@ -694,7 +689,7 @@ mod tests {
         );
 
         // And a recording tells the two apart.
-        let export: Value = serde_json::from_str(&recorder.export(None)).unwrap();
+        let export: Value = serde_json::from_str(&recorder.export()).unwrap();
         let avatars = export["avatars"].as_array().unwrap();
         assert_eq!(avatars.len(), 2);
         assert_ne!(avatars[0]["entity"], avatars[1]["entity"]);
@@ -741,7 +736,7 @@ mod tests {
         let summoned = hits(&mut recorder)[1].what.clone();
         assert!(summoned.starts_with("Linnea: ") && summoned.ends_with(" (team)"));
 
-        let export: Value = serde_json::from_str(&recorder.export(None)).unwrap();
+        let export: Value = serde_json::from_str(&recorder.export()).unwrap();
         assert_eq!(export["format"], "gi-rotation");
         assert_eq!(export["version"], 2);
         assert_eq!(export["game"], "7.2");
@@ -765,11 +760,6 @@ mod tests {
                  "element": "Geo", "who": "Zibai", "what": "Unknown hit"},
             ])
         );
-
-        // A part of it: the times count from its first event.
-        let part: Value = serde_json::from_str(&recorder.export(Some(2..3))).unwrap();
-        assert_eq!(part["events"].as_array().unwrap().len(), 1);
-        assert_eq!(part["events"][0]["t"], 0.0);
     }
 
     #[test]
