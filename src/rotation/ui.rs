@@ -75,6 +75,15 @@ fn short(value: f64) -> String {
     }
 }
 
+/// What the meter reads the game with, for whoever wonders why a hit has no name: shown when
+/// the status is pointed at.
+fn about(game_version: &str, data_serial: u64) -> String {
+    format!(
+        "Reads the traffic of game version {game_version}.\n\
+         Names of hits: data set {data_serial}. A newer set is fetched when the app starts."
+    )
+}
+
 fn percent(part: f64, whole: f64) -> f64 {
     if whole > 0.0 {
         100.0 * part / whole
@@ -164,22 +173,18 @@ impl RotationUi {
         self.toolbar(ui, recorder);
 
         let lost_packets = recorder.lost_packets();
-        let status = format!(
-            "{} - game {} - data {}",
-            if recorder.is_recording() {
-                "Recording"
-            } else {
-                "Paused"
-            },
-            recorder.game_version(),
-            recorder.data_serial()
-        );
+        let status = if recorder.is_recording() {
+            "Recording"
+        } else {
+            "Paused"
+        };
+        let about = about(recorder.game_version(), recorder.data_serial());
         let rows = recorder.rows();
         let summary = Summary::of(rows);
 
         if !self.compact {
             ui.separator();
-            ui.label(status);
+            ui.label(status).on_hover_text(about);
             if lost_packets > 0 {
                 ui.colored_label(
                     WARNING_COLOR,
@@ -513,6 +518,23 @@ mod tests {
     }
 
     #[test]
+    fn what_the_game_is_read_with_is_said_when_the_status_is_pointed_at() {
+        assert_eq!(
+            about("7.2", 2),
+            "Reads the traffic of game version 7.2.\n\
+             Names of hits: data set 2. A newer set is fetched when the app starts."
+        );
+
+        // Not in the window itself.
+        let mut recorder = played();
+        let text = window_text(&mut RotationUi::default(), &mut recorder);
+        assert!(
+            !text.contains("game version") && !text.contains("data set"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn the_window_shows_what_was_recorded_by_character() {
         let mut recorder = played();
         recorder.set_lost_packets(3);
@@ -522,7 +544,7 @@ mod tests {
         assert_shows(
             &text,
             &[
-                "Recording - game 7.2",
+                "Recording",
                 "The capture missed 3 packets",
                 "4,000 damage",
                 "1,600 dps",

@@ -252,6 +252,13 @@ impl<'a> Names<'a> {
         let known = self.avatars.get(&seen.who).copied();
         let avatar = known.map(|known| known.0);
         let attack = self.attack(seen.origin.as_ref(), avatar);
+        // An attack that states no multiplier of its own is scaled by what the character's
+        // abilities give its tag.
+        let talents: &[String] = match (attack, avatar) {
+            (Some(attack), _) if !attack.talents.is_empty() => &attack.talents,
+            (Some(attack), Some(avatar)) => self.table.tag_talents(avatar, attack),
+            _ => &[],
+        };
         // A talent of one character can make another attack: the hit is the attacker's, the
         // talent that scales it is not.
         let talents_of = attack
@@ -261,7 +268,7 @@ impl<'a> Names<'a> {
 
         let category = attack.map_or(Category::Other, Category::of);
         let mut what = match attack {
-            Some(attack) => match attack.talents.first() {
+            Some(attack) => match talents.first() {
                 Some(talent) => {
                     let label = talents_of
                         .or(avatar)
@@ -314,9 +321,7 @@ impl<'a> Names<'a> {
             damage: hit.damage,
             crit: hit.crit,
             element: hit.element_name(),
-            talents: attack
-                .map(|attack| attack.talents.clone())
-                .unwrap_or_default(),
+            talents: talents.to_vec(),
             talents_of: talents_of.unwrap_or(0),
             tag: attack.and_then(|attack| attack.tag.clone()),
             tags: attack.map(|attack| attack.tags.clone()).unwrap_or_default(),

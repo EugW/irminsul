@@ -631,6 +631,24 @@ mod tests {
     }
 
     #[test]
+    fn a_normal_attack_of_an_older_character_is_named_by_what_it_gives_the_attacks_tag() {
+        const KAEYA: u32 = 10000015;
+        const KAEYA_ENTITY: u32 = 0x0800_000e;
+        let mut recorder = recorder();
+        feed(&mut recorder, 0.0, cast(KAEYA_ENTITY, 10073));
+        feed(&mut recorder, 0.5, hit(normal(KAEYA_ENTITY)));
+
+        let rows = hits(&mut recorder);
+        assert_eq!(
+            (rows[0].avatar, rows[0].character.as_str()),
+            (KAEYA, "Kaeya")
+        );
+        assert_eq!(rows[0].talents, ["s1.p1"]);
+        assert_eq!(rows[0].what, "1-Hit DMG");
+        assert_eq!(rows[0].talents_of, 0);
+    }
+
+    #[test]
     fn a_hit_the_table_does_not_know_is_still_counted_under_the_best_name_there_is() {
         let mut recorder = recorder();
         feed(&mut recorder, 0.0, cast(ZIBAI_ENTITY, 11262));
