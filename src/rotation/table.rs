@@ -41,6 +41,10 @@ pub struct Avatar {
     /// Hash of an animation event's name -> the normal, charged or plunging attack it is.
     #[serde(default)]
     anim: HashMap<u32, Attack>,
+    /// Attack tag -> the talent parameters the character's own abilities scale its attacks of
+    /// that tag by.
+    #[serde(default)]
+    tags: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,6 +129,22 @@ impl HitTable {
 
     pub fn anim_attack(&self, avatar: u32, event: u32) -> Option<&Attack> {
         self.avatars.get(&avatar)?.anim.get(&event)
+    }
+
+    /// The talent parameters that scale an attack which states no multiplier of its own,
+    /// when `avatar` deals it. Such an attack says 100%, or nothing, and one of the
+    /// character's abilities gives its tag the multiplier: the normal attacks of the older
+    /// characters, a character's blades. Of the more exact tag first.
+    pub fn tag_talents(&self, avatar: u32, attack: &Attack) -> &[String] {
+        let Some(given) = self.avatars.get(&avatar).map(|avatar| &avatar.tags) else {
+            return &[];
+        };
+        attack
+            .tags
+            .iter()
+            .chain(&attack.tag)
+            .find_map(|tag| given.get(tag))
+            .map_or(&[], Vec::as_slice)
     }
 
     pub fn ability_attack(&self, ability: u32, local_id: u32) -> Option<&Attack> {
@@ -223,8 +243,9 @@ mod tests {
     }
 
     #[test]
-    fn an_attack_that_states_no_multiplier_is_known_by_its_further_tag() {
+    fn an_attack_that_states_no_multiplier_is_scaled_by_what_its_character_gives_its_tag() {
         let table = HitTable::load().unwrap();
+        let (vesna, kaeya, zibai) = (10000143, 10000015, 10000126);
 
         // Vesna's skill, as in 7.2: her attacks state 100% and another ability of hers gives
         // the attacks of a tag their multiplier.
@@ -232,7 +253,16 @@ mod tests {
         let attack = table.ability_attack(ability, 33059).unwrap();
         assert_eq!(attack.tag.as_deref(), Some("StarSwirlWindDamage"));
         assert_eq!(attack.tags, ["Vesna_Elemental_Art_C_Sword_Star"]);
-        assert_eq!(attack.talents, ["s2.p7", "a1.p3"]);
+        assert!(attack.talents.is_empty());
+        assert_eq!(table.tag_talents(vesna, attack), ["s2.p7", "a1.p3"]);
+        // Dealt by someone whose abilities give the tag nothing, it is scaled by nothing.
+        assert!(table.tag_talents(zibai, attack).is_empty());
+
+        // Kaeya's first normal attack: its animation event has a number of its own, his
+        // damage handler names its tag, which every character's first attack has.
+        let attack = table.anim_attack(kaeya, name_hash("ATK01")).unwrap();
+        assert!(attack.talents.is_empty());
+        assert_eq!(table.tag_talents(kaeya, attack), ["s1.p1"]);
         assert_eq!(
             table.label(10000143, "s2.p7").as_deref(),
             Some("Windborne Sword Lv. 3 Spirit Blade Stellar Swirl DMG")

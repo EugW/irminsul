@@ -1,7 +1,7 @@
 {
-  "serial": 1,
+  "serial": 2,
   "files": {
     "rotation_profile.json": 324104372,
-    "hit_table.json.gz": 419780463
+    "hit_table.json.gz": 2032615751
   }
 }
