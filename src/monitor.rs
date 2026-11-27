@@ -6,8 +6,8 @@ use std::time::Instant;
 use anime_game_data::AnimeGameData;
 use anyhow::{Context, Result, anyhow};
 use auto_artifactarium::{
-    GameCommand, GamePacket, GameSniffer, matches_achievement_packet, matches_avatar_packet,
-    matches_item_packet,
+    ConnectionPacket, GameCommand, GamePacket, GameSniffer, matches_achievement_packet,
+    matches_avatar_packet, matches_item_packet,
 };
 use base64::prelude::*;
 use chrono::prelude::*;
@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::capture::{BackendType, create_capture};
 use crate::player_data::PlayerData;
+use crate::rotation::{self, Conditioner, Direction};
 use crate::{APP_ID, AppState, DataUpdated, Message, State};
 
 struct AppStateManager {
@@ -54,6 +55,10 @@ pub struct Monitor {
     log_packet_rx: watch::Receiver<bool>,
     player_data: PlayerData,
     sniffer: GameSniffer,
+    conditioner: Conditioner,
+    /// Packets the capture missed so far, as the conditioner counts them.
+    lost_packets: (u64, u64),
+    started: Instant,
     capture_cancel_token: Option<CancellationToken>,
     packet_tx: mpsc::UnboundedSender<Vec<u8>>,
     packet_rx: mpsc::UnboundedReceiver<Vec<u8>>,
@@ -80,6 +85,9 @@ impl Monitor {
             ui_message_rx,
             log_packet_rx,
             sniffer,
+            conditioner: Conditioner::new(),
+            lost_packets: (0, 0),
+            started: Instant::now(),
             capture_cancel_token: None,
             packet_tx,
             packet_rx,
@@ -132,8 +140,37 @@ impl Monitor {
     }
 
     fn handle_packet(&mut self, packet: Vec<u8>) {
-        let Some(GamePacket::Commands(commands)) = self.sniffer.receive_packet(packet) else {
-            return;
+        // The sniffer gets the stream repaired, so a packet the capture missed costs one
+        // message instead of stalling it (see rotation::frames).
+        for repaired in self.conditioner.push(&packet) {
+            self.handle_frame(repaired.direction, repaired.frame);
+        }
+
+        let lost = self.conditioner.lost_packets();
+        if lost != self.lost_packets {
+            tracing::warn!(
+                "the capture missed packets: {} sent, {} received in total",
+                lost.0,
+                lost.1
+            );
+            self.lost_packets = lost;
+            // Only what the client sent matters to the recorder.
+            if let Some(recorder) = rotation::recorder().as_mut() {
+                recorder.set_lost_packets(lost.0);
+            }
+        }
+    }
+
+    fn handle_frame(&mut self, direction: Direction, packet: Vec<u8>) {
+        let commands = match self.sniffer.receive_packet(packet) {
+            Some(GamePacket::Commands(commands)) => commands,
+            Some(GamePacket::Connection(ConnectionPacket::HandshakeRequested)) => {
+                if let Some(recorder) = rotation::recorder().as_mut() {
+                    recorder.new_connection();
+                }
+                return;
+            }
+            _ => return,
         };
 
         let log_packets = *self.log_packet_rx.borrow_and_update();
@@ -147,6 +184,18 @@ impl Monitor {
                 if let Err(e) = log_command(&command) {
                     tracing::info!("error logging command {e}");
                 }
+            }
+
+            // Hits are decided by the client: the rotation recorder reads what it sends.
+            if direction == Direction::Sent
+                && let Some(body) = command.proto_data.get(usize::from(command.header_len)..)
+                && let Some(recorder) = rotation::recorder().as_mut()
+            {
+                recorder.on_command(
+                    command.command_id,
+                    body,
+                    self.started.elapsed().as_secs_f64(),
+                );
             }
 
             if let Some(items) = matches_item_packet(&command) {

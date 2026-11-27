@@ -1,0 +1,31 @@
+{
+  "game": "7.2",
+  "union": {"cmd": 24007, "entry": 12, "cmd_id": 2, "body": 14},
+  "skill_cast": {"cmd": 21893, "caster": 13, "skill": 14},
+  "gadget_create": {"cmd": 3100, "entity": 7, "config": 9, "owner": 2},
+  "combat_invoke": {"cmd": 5791, "entry": 14, "kind": 6, "data": 8, "being_hit": 1, "attack_result": 12},
+  "attack_result": {
+    "attacker": 1,
+    "element": 2,
+    "target": 4,
+    "crit": 7,
+    "ability": 13,
+    "damage": 14,
+    "anim_event_hash": 155,
+    "contributors": 636
+  },
+  "ability": {"caster": 14, "instance": 7, "local_id": 8},
+  "ability_invoke": {
+    "cmd": 4433,
+    "entry": 14,
+    "lists": {"29899": 12, "20121": 9},
+    "kind": 1,
+    "data": 2,
+    "entity": 7,
+    "add_ability": 13,
+    "added": 15,
+    "added_name": 1,
+    "added_instance": 4,
+    "name_hash": 2
+  }
+}

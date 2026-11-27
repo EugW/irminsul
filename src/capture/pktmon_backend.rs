@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::FusedStream;
 use pktmon::filter::{PktMonFilter, TransportProtocol};
-use pktmon::{Capture, Packet};
+use pktmon::{Capture, Packet, PacketPayload};
 
 use crate::capture::{CaptureBackend, CaptureError, PORT_RANGE, Result};
 
@@ -50,7 +50,11 @@ impl CaptureBackend for PktmonBackend {
     async fn next_packet(&mut self) -> Result<Vec<u8>> {
         futures::select! {
             packet = self.stream.select_next_some() => {
-                Ok(packet.payload.to_vec().clone())
+                Ok(match &packet.payload {
+                    // An adapter without a link layer (a VPN's) delivers bare IP packets.
+                    PacketPayload::IP(ip) => crate::rotation::frames::with_ethernet_header(ip),
+                    payload => payload.to_vec().clone(),
+                })
             },
             complete => Err(CaptureError::CaptureClosed),
         }
