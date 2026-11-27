@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::monitor::Monitor;
 use crate::player_data::ExportSettings;
+use crate::rotation::ui::RotationUi;
 use crate::update::check_for_app_update;
 use crate::{
     AppState, ConfirmationType, Message, ReloadHandle, State, TracingLevel, admin, capture,
@@ -90,6 +91,8 @@ pub struct IrminsulApp {
 
     restarting: bool,
 
+    rotation_ui: RotationUi,
+
     saved_state: SavedAppState,
 }
 
@@ -135,6 +138,9 @@ fn start_async_runtime(
             if let Err(e) = check_for_app_update(&state_tx, &mut ui_message_rx).await {
                 tracing::error!("error checking for update: {e}");
             }
+
+            // Newer names and traffic layout for the damage meter, if any are published.
+            tokio::spawn(crate::rotation::data::update());
 
             // Check for wish URL
             tokio::spawn(async move {
@@ -220,6 +226,7 @@ impl IrminsulApp {
             optimizer_save_path: None,
             optimizer_export_target: OptimizerExportTarget::None,
             restarting: false,
+            rotation_ui: RotationUi::default(),
             state_rx,
             wish_url_rx,
         }
@@ -240,6 +247,7 @@ impl eframe::App for IrminsulApp {
         });
 
         self.toasts.show(ctx);
+        self.rotation_ui.show(ctx);
         if let Some(optimizer_save_dialog) = &mut self.optimizer_save_dialog {
             optimizer_save_dialog.update(ctx);
         }
@@ -529,6 +537,8 @@ impl IrminsulApp {
         self.wish_ui(ui);
         ui.separator();
         self.achievement_ui(ui, app_state);
+        ui.separator();
+        self.rotation_ui.section(ui);
     }
 
     fn capture_ui(&mut self, ui: &mut egui::Ui, app_state: &AppState) {

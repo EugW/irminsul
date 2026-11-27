@@ -1,0 +1,819 @@
+//! Keeps the events of the fights played, names them for the meter, and writes recordings.
+
+use std::collections::HashSet;
+use std::ops::Range;
+
+use anyhow::Result;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::data::Data;
+use super::events::{AvatarFacts, Event, Seen, Tracker};
+use super::meter::{Names, Row, RowKind};
+use super::table::HitTable;
+
+/// The most hits and casts kept. Left recording for hours of play, the oldest go.
+const MAX_EVENTS: usize = 100_000;
+
+pub struct Recorder {
+    tracker: Tracker,
+    table: HitTable,
+    /// Which publication of the game data the profile and the table are (see `data`).
+    data_serial: u64,
+    recording: bool,
+    /// Client packets the capture missed since it started: hits may be missing with them.
+    lost_packets: u64,
+
+    events: Vec<(f64, Event)>,
+    /// What each event came to, and its name: made when asked for. Those of the current
+    /// connection are made again when it says something that changes them.
+    seen: Vec<Seen>,
+    rows: Vec<Row>,
+    /// Events before this belong to an earlier connection: its entities are gone, so what
+    /// they came to stays as it was.
+    session_start: usize,
+    /// The tracker's revision the current connection's rows were made with.
+    built: u64,
+    /// The avatars of the connections that have ended.
+    past_avatars: Vec<AvatarFacts>,
+}
+
+impl Recorder {
+    /// A recorder with the newest game data at hand.
+    pub fn new() -> Result<Self> {
+        Ok(Self::with(Data::at_hand()?))
+    }
+
+    pub fn with(data: Data) -> Self {
+        Self {
+            tracker: Tracker::new(data.profile),
+            table: data.table,
+            data_serial: data.serial,
+            recording: true,
+            lost_packets: 0,
+            events: Vec::new(),
+            seen: Vec::new(),
+            rows: Vec::new(),
+            session_start: 0,
+            built: 0,
+            past_avatars: Vec::new(),
+        }
+    }
+
+    /// Takes newer game data. The traffic is read with its profile from here on, and the
+    /// current connection's events are named again with its table. What a recording says of
+    /// them does not depend on the table.
+    pub fn set_data(&mut self, data: Data) {
+        self.tracker.set_profile(data.profile);
+        self.table = data.table;
+        self.data_serial = data.serial;
+        self.seen.truncate(self.session_start);
+        self.rows.truncate(self.session_start);
+    }
+
+    /// The game version the profile was made for.
+    pub fn game_version(&self) -> &str {
+        self.tracker.game_version()
+    }
+
+    /// Which publication of the game data is in use.
+    pub fn data_serial(&self) -> u64 {
+        self.data_serial
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recording
+    }
+
+    /// While not recording, hits and casts are not kept, but entities are still followed so a
+    /// later hit can be explained.
+    pub fn set_recording(&mut self, recording: bool) {
+        self.recording = recording;
+    }
+
+    pub fn lost_packets(&self) -> u64 {
+        self.lost_packets
+    }
+
+    pub fn set_lost_packets(&mut self, lost: u64) {
+        self.lost_packets = lost;
+    }
+
+    /// Forgets the recorded hits and casts. What is known about the entities is kept.
+    pub fn clear(&mut self) {
+        self.events.clear();
+        self.seen.clear();
+        self.rows.clear();
+        self.past_avatars.clear();
+        self.session_start = 0;
+    }
+
+    /// The game connected anew: its entity ids start over.
+    pub fn new_connection(&mut self) {
+        self.refresh();
+        self.past_avatars.extend(self.tracker.avatars());
+        self.session_start = self.events.len();
+        self.tracker.new_connection();
+        self.built = self.tracker.revision();
+    }
+
+    /// A client to server command, with the time it was captured at in seconds.
+    pub fn on_command(&mut self, cmd_id: u16, body: &[u8], t: f64) {
+        for event in self.tracker.on_command(cmd_id, body) {
+            self.keep(t, event);
+        }
+    }
+
+    fn keep(&mut self, t: f64, event: Event) {
+        if !self.recording {
+            return;
+        }
+        if self.events.len() >= MAX_EVENTS {
+            // A tenth at a time, so this is not done for every event from here on.
+            let dropped = MAX_EVENTS / 10;
+            self.events.drain(..dropped);
+            self.seen.drain(..dropped.min(self.seen.len()));
+            self.rows.drain(..dropped.min(self.rows.len()));
+            self.session_start = self.session_start.saturating_sub(dropped);
+        }
+        self.events.push((t, event));
+    }
+
+    /// Makes the rows of the events that have none yet. A character identified late, or a
+    /// gadget's numbering settled, changes rows made earlier: then the current connection's
+    /// rows are all made again.
+    fn refresh(&mut self) {
+        if self.built != self.tracker.revision() {
+            self.seen.truncate(self.session_start);
+            self.rows.truncate(self.session_start);
+            self.built = self.tracker.revision();
+        }
+        if self.rows.len() == self.events.len() {
+            return;
+        }
+
+        let avatars = self.tracker.avatars();
+        let names = Names::new(&self.table, &avatars, self.tracker.gadget_hits());
+        let (seen, rows): (Vec<Seen>, Vec<Row>) = self.events[self.rows.len()..]
+            .iter()
+            .map(|(t, event)| {
+                let seen = self.tracker.seen(event);
+                let row = names.row(*t, event, &seen);
+                (seen, row)
+            })
+            .unzip();
+        self.seen.extend(seen);
+        self.rows.extend(rows);
+    }
+
+    /// Everything recorded, oldest first.
+    pub fn rows(&mut self) -> &[Row] {
+        self.refresh();
+        &self.rows
+    }
+
+    /// The recording, or the part of it the rows of `range` are, as a `gi-rotation` file.
+    ///
+    /// The file says of every hit only what the game said: who dealt it, for how much, and
+    /// what it named as its source. Which talent that is, is for the reader to work out from
+    /// game data, so a file stays good when that data is corrected. The names the meter gave
+    /// (`who`, `what`) are in it as notes for people. Times count from the first event.
+    pub fn export(&mut self, range: Option<Range<usize>>) -> String {
+        self.refresh();
+        let range = range.unwrap_or(0..self.events.len());
+        let range = range.start.min(self.events.len())..range.end.min(self.events.len());
+        let origin = self.events[range.clone()]
+            .first()
+            .map_or(0.0, |event| event.0);
+        let seconds = |t: f64| ((t - origin) * 1000.0).round() / 1000.0;
+
+        let mut entities: HashSet<u64> = HashSet::new();
+        let mut events = Vec::with_capacity(range.len());
+        for index in range {
+            let (t, event) = &self.events[index];
+            let (seen, row) = (&self.seen[index], &self.rows[index]);
+            entities.insert(seen.who);
+            entities.extend(&seen.contributors);
+
+            let mut item = match event {
+                Event::Cast { skill, .. } => json!({
+                    "type": "cast",
+                    "t": seconds(*t),
+                    "entity": seen.who,
+                    "skill": skill,
+                }),
+                Event::Hit(hit) => {
+                    let mut item = match &seen.origin {
+                        Some(origin) => serde_json::to_value(origin).expect("plain data"),
+                        None => json!({}),
+                    };
+                    item["type"] = json!("hit");
+                    item["t"] = json!(seconds(*t));
+                    item["attacker"] = json!(seen.who);
+                    item["damage"] = json!((f64::from(hit.damage) * 10.0).round() / 10.0);
+                    item["crit"] = json!(hit.crit);
+                    item["element"] = json!(hit.element_name());
+                    if !seen.contributors.is_empty() {
+                        item["contributors"] = json!(seen.contributors);
+                    }
+                    item["what"] = json!(row.what);
+                    item
+                }
+            };
+            if row.kind == RowKind::Hit || row.avatar != 0 {
+                item["who"] = json!(row.character);
+            }
+            events.push(item);
+        }
+
+        let avatars: Vec<AvatarFacts> = self
+            .past_avatars
+            .iter()
+            .cloned()
+            .chain(self.tracker.avatars())
+            .filter(|facts| entities.contains(&facts.entity))
+            .collect();
+
+        let export = Export {
+            format: "gi-rotation",
+            version: 2,
+            source: format!(
+                "irminsul {}, data {} of game data {}",
+                env!("CARGO_PKG_VERSION"),
+                self.data_serial,
+                self.table
+                    .revision
+                    .get(..12)
+                    .unwrap_or(&self.table.revision),
+            ),
+            game: self.tracker.game_version(),
+            avatars,
+            events,
+        };
+        serde_json::to_string(&export).expect("a recording is plain data")
+    }
+}
+
+/// The `gi-rotation` format, version 2.
+#[derive(Serialize)]
+struct Export<'a> {
+    format: &'static str,
+    version: u32,
+    /// What made the file, for a person reading it.
+    source: String,
+    /// The game version whose traffic it was read as.
+    game: &'a str,
+    /// The avatar entities of the events, with what tells which characters they are.
+    avatars: Vec<AvatarFacts>,
+    /// Casts `{type, t, entity, skill}` and hits `{type, t, attacker, damage, crit, element,
+    /// contributors}` with the fields of the hit's `Origin`. `who` and `what` are notes.
+    events: Vec<Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::events::testing::*;
+    use super::super::meter::Summary;
+    use super::super::profile::Profile;
+    use super::*;
+
+    const ZIBAI: u32 = 10000126;
+    const LINNEA: u32 = 10000130;
+    const COLUMBINA: u32 = 10000125;
+    const SANDRONE: u32 = 10000133;
+    const NICOLE: u32 = 10000131;
+
+    const ZIBAI_ENTITY: u32 = 0x0800_0008;
+    const LINNEA_ENTITY: u32 = 0x0800_0002;
+    const COLUMBINA_ENTITY: u32 = 0x0800_0004;
+    const SANDRONE_ENTITY: u32 = 0x0800_0006;
+    const NICOLE_ENTITY: u32 = 0x0800_000a;
+    const LINNEA_SUMMON: u32 = 0xa030_0412;
+    /// Gadget id of Linnea's summon, whose abilities are numbered one later than listed.
+    const LINNEA_SUMMON_CONFIG: u32 = 41130001;
+
+    fn recorder() -> Recorder {
+        Recorder::new().unwrap()
+    }
+
+    fn feed(recorder: &mut Recorder, t: f64, command: (u16, Vec<u8>)) {
+        recorder.on_command(command.0, &command.1, t);
+    }
+
+    fn hits(recorder: &mut Recorder) -> Vec<Row> {
+        recorder
+            .rows()
+            .iter()
+            .filter(|row| row.kind == RowKind::Hit)
+            .cloned()
+            .collect()
+    }
+
+    fn normal(entity: u32) -> HitSpec {
+        HitSpec {
+            anim_event: Some("ATK01"),
+            ..HitSpec::by(entity)
+        }
+    }
+
+    #[test]
+    fn an_ability_hit_is_named_by_the_talent_parameter_behind_it() {
+        let mut recorder = recorder();
+        feed(
+            &mut recorder,
+            0.0,
+            announce(ZIBAI_ENTITY, 13, "Avatar_Zibai_ElementalArt_Extra"),
+        );
+        // Batched with another command, as hits arrive.
+        let spec = HitSpec {
+            damage: 79288.1,
+            ability: Some((ZIBAI_ENTITY, 13, 35371)),
+            ..HitSpec::by(ZIBAI_ENTITY)
+        };
+        feed(
+            &mut recorder,
+            1.5,
+            union(&[cast(ZIBAI_ENTITY, 11262), hit(spec)]),
+        );
+
+        let rows = hits(&mut recorder);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!((row.avatar, row.character.as_str()), (ZIBAI, "Zibai"));
+        assert_eq!(row.what, "Spirit Steed's Stride 1-Hit DMG");
+        assert_eq!(row.talents, ["s2.p1"]);
+        assert_eq!((row.damage, row.crit, row.element), (79288.1, true, "Geo"));
+        assert_eq!(row.unresolved, None);
+    }
+
+    #[test]
+    fn a_normal_attack_is_named_by_its_animation_event() {
+        let mut recorder = recorder();
+        feed(&mut recorder, 0.0, cast(ZIBAI_ENTITY, 11261));
+        let spec = HitSpec {
+            element: 0,
+            crit: false,
+            ..normal(ZIBAI_ENTITY)
+        };
+        feed(&mut recorder, 0.2, hit(spec));
+
+        let rows = hits(&mut recorder);
+        assert_eq!(rows[0].talents, ["s1.p1"]);
+        assert_eq!(
+            (rows[0].what.as_str(), rows[0].element, rows[0].crit),
+            ("1-Hit DMG", "Physical", false)
+        );
+    }
+
+    #[test]
+    fn a_character_is_known_from_an_announced_ability_before_it_casts() {
+        let mut recorder = recorder();
+        // The hit comes first: nothing says yet whose entity this is.
+        feed(&mut recorder, 0.0, hit(normal(ZIBAI_ENTITY)));
+        let rows = hits(&mut recorder);
+        assert_eq!((rows[0].avatar, rows[0].character.as_str()), (0, "Unknown"));
+        assert!(rows[0].unresolved.is_some());
+        // It is counted all the same.
+        assert_eq!(rows[0].damage, 1000.0);
+
+        // Learning it afterwards names the earlier hit too.
+        feed(
+            &mut recorder,
+            1.0,
+            announce(ZIBAI_ENTITY, 11, "Avatar_Zibai_ElementalArt"),
+        );
+        let rows = hits(&mut recorder);
+        assert_eq!(
+            (rows[0].avatar, rows[0].character.as_str()),
+            (ZIBAI, "Zibai")
+        );
+        assert_eq!(rows[0].talents, ["s1.p1"]);
+    }
+
+    #[test]
+    fn another_characters_ability_on_an_entity_does_not_make_it_that_character() {
+        let mut recorder = recorder();
+        // Two of Zibai's own, and one a teammate's talent put on her.
+        for (instance, ability) in [
+            (11, "Avatar_Zibai_ElementalArt"),
+            (12, "Avatar_Linnea_ElementalArt"),
+            (13, "Avatar_Zibai_ElementalArt_Extra"),
+        ] {
+            feed(
+                &mut recorder,
+                0.0,
+                announce(ZIBAI_ENTITY, instance, ability),
+            );
+        }
+        feed(&mut recorder, 1.0, hit(normal(ZIBAI_ENTITY)));
+
+        assert_eq!(hits(&mut recorder)[0].avatar, ZIBAI);
+    }
+
+    #[test]
+    fn a_summon_hit_belongs_to_its_owner_and_finds_its_ability_by_the_hits() {
+        let mut recorder = recorder();
+        feed(&mut recorder, 0.0, cast(LINNEA_ENTITY, 11302));
+        feed(
+            &mut recorder,
+            0.1,
+            gadget(LINNEA_SUMMON, LINNEA_SUMMON_CONFIG, LINNEA_ENTITY),
+        );
+
+        // The summon's abilities are numbered one later than its config lists them: number 3
+        // is its second listed ability. Only that reading makes both hits attacks.
+        for (t, local_id) in [(1.0, 163851), (1.4, 98323)] {
+            let spec = HitSpec {
+                ability: Some((LINNEA_SUMMON, 3, local_id)),
+                ..HitSpec::by(LINNEA_ENTITY)
+            };
+            feed(&mut recorder, t, hit(spec));
+        }
+        // A hit the summon itself is the attacker of is its owner's as well.
+        let spec = HitSpec {
+            ability: Some((LINNEA_SUMMON, 4, 196635)),
+            ..HitSpec::by(LINNEA_SUMMON)
+        };
+        feed(&mut recorder, 2.0, hit(spec));
+
+        let rows = hits(&mut recorder);
+        assert_eq!(
+            rows.iter().map(|row| row.avatar).collect::<Vec<_>>(),
+            [LINNEA; 3]
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.talents.clone())
+                .collect::<Vec<_>>(),
+            [["s2.p1"], ["s2.p1"], ["s2.p2"]]
+        );
+    }
+
+    #[test]
+    fn team_damage_lists_who_it_is_computed_from() {
+        let mut recorder = recorder();
+        feed(&mut recorder, 0.0, cast(ZIBAI_ENTITY, 11262));
+        feed(&mut recorder, 0.0, cast(COLUMBINA_ENTITY, 11252));
+        // The projectile of a Lunar-Crystallize reaction: its one ability deals the hit.
+        feed(
+            &mut recorder,
+            0.5,
+            gadget(0xa030_0427, 70950235, 0x4800_0001),
+        );
+        let spec = HitSpec {
+            ability: Some((0xa030_0427, 1, 2097164)),
+            contributors: vec![COLUMBINA_ENTITY, ZIBAI_ENTITY],
+            ..HitSpec::by(ZIBAI_ENTITY)
+        };
+        feed(&mut recorder, 1.0, hit(spec));
+
+        let rows = hits(&mut recorder);
+        assert_eq!(rows[0].avatar, ZIBAI);
+        assert!(rows[0].talents.is_empty());
+        assert_eq!(rows[0].tag.as_deref(), Some("MoonCrystallizeWaterDamage"));
+        assert_eq!(rows[0].contributors, [COLUMBINA, ZIBAI]);
+        assert_eq!(rows[0].what, "Lunar-Crystallize (team)");
+    }
+
+    #[test]
+    fn a_hit_scaled_by_a_constellation_is_called_by_it() {
+        let mut recorder = recorder();
+        feed(&mut recorder, 0.0, cast(SANDRONE_ENTITY, 11331));
+        feed(
+            &mut recorder,
+            0.0,
+            announce(
+                SANDRONE_ENTITY,
+                21,
+                "Avatar_Marionette_ExtraAttackBullet_Loop",
+            ),
+        );
+        let spec = HitSpec {
+            element: 5,
+            ability: Some((SANDRONE_ENTITY, 21, 1041)),
+            ..HitSpec::by(SANDRONE_ENTITY)
+        };
+        feed(&mut recorder, 1.0, hit(spec));
+
+        let rows = hits(&mut recorder);
+        assert_eq!(rows[0].talents, ["c6.p2"]);
+        assert_eq!(rows[0].talents_of, 0);
+        assert_eq!(
+            rows[0].what,
+            "C6 Narcissus Wakes, Her Eyes Upon the Dawn (c6.p2)"
+        );
+        assert_eq!(rows[0].element, "Cryo");
+    }
+
+    #[test]
+    fn a_hit_scaled_by_another_characters_talent_says_whose() {
+        // Nicole's first constellation makes the active character attack: the hit is that
+        // character's, the value that scales it is Nicole's.
+        let mut recorder = recorder();
+        feed(&mut recorder, 0.0, cast(SANDRONE_ENTITY, 11331));
+        feed(
+            &mut recorder,
+            0.0,
+            announce(SANDRONE_ENTITY, 30, "Avatar_Nicole_Constellation_2"),
+        );
+        let spec = HitSpec {
+            element: 5,
+            ability: Some((SANDRONE_ENTITY, 30, 35331)),
+            ..HitSpec::by(SANDRONE_ENTITY)
+        };
+        feed(&mut recorder, 1.0, hit(spec));
+
+        let rows = hits(&mut recorder);
+        assert_eq!(
+            (rows[0].avatar, rows[0].character.as_str()),
+            (SANDRONE, "Sandrone")
+        );
+        assert_eq!(rows[0].talents, ["c1.p1"]);
+        assert_eq!(rows[0].talents_of, NICOLE);
+        assert_eq!(
+            rows[0].what,
+            "Nicole: C1 \"Do Not Be Afraid, Child Who Is Loved\" (c1.p1)"
+        );
+    }
+
+    #[test]
+    fn a_reaction_is_the_hit_of_whoever_triggered_it() {
+        // Overloaded, as recorded in 7.2: the ability is one of an entity that only deals
+        // reactions and announces nothing, the attacker is the character.
+        let mut recorder = recorder();
+        feed(&mut recorder, 0.0, cast(NICOLE_ENTITY, 11312));
+        let spec = HitSpec {
+            element: 1,
+            crit: false,
+            ability: Some((0x9810_0001, 14, 65539)),
+            ..HitSpec::by(NICOLE_ENTITY)
+        };
+        feed(&mut recorder, 0.2, hit(spec));
+
+        let rows = hits(&mut recorder);
+        assert_eq!(
+            (rows[0].avatar, rows[0].character.as_str()),
+            (NICOLE, "Nicole")
+        );
+        assert_eq!(rows[0].what, "Overloaded");
+        assert_eq!(rows[0].tag.as_deref(), Some("ExplodeDamage"));
+        assert!(rows[0].talents.is_empty());
+        assert_eq!(
+            (rows[0].element, rows[0].unresolved.as_deref()),
+            ("Pyro", None)
+        );
+    }
+
+    #[test]
+    fn what_the_ground_does_is_nobodys_hit() {
+        // The shock of electrified water, as recorded in 7.2: dealt by the level entity.
+        const LEVEL: u32 = 0x5800_010c;
+        let mut recorder = recorder();
+        let spec = HitSpec {
+            element: 4,
+            crit: false,
+            ability: Some((LEVEL, 1, 10)),
+            ..HitSpec::by(LEVEL)
+        };
+        feed(&mut recorder, 0.0, hit(spec));
+
+        let rows = hits(&mut recorder);
+        assert_eq!(
+            (rows[0].avatar, rows[0].character.as_str()),
+            (0, "Environment")
+        );
+        assert_eq!(rows[0].what, "Electro-Charged");
+        assert_eq!(rows[0].tag.as_deref(), Some("ShockDamage"));
+        assert_eq!(rows[0].unresolved, None);
+    }
+
+    #[test]
+    fn hits_that_share_a_tag_are_told_apart_by_their_further_tags() {
+        const VESNA: u32 = 10000143;
+        const VESNA_ENTITY: u32 = 0x0800_000c;
+        const TEAM: u32 = 0x4800_0001;
+        /// Gadget id of a Stellar Swirl vortex, whose one ability bursts once or twice.
+        const VORTEX: u32 = 70950237;
+
+        let mut recorder = recorder();
+        feed(&mut recorder, 0.0, cast(VESNA_ENTITY, 11432));
+        feed(
+            &mut recorder,
+            0.0,
+            announce(VESNA_ENTITY, 9, "Avatar_Girl_Sword_Vesna_AniEvent_Attack"),
+        );
+        // Her sword's Stellar Swirl hit: the attack states 100%, its further tag is what a
+        // talent parameter is given to.
+        let spec = HitSpec {
+            element: 7,
+            ability: Some((VESNA_ENTITY, 9, 33059)),
+            ..HitSpec::by(VESNA_ENTITY)
+        };
+        feed(&mut recorder, 1.0, hit(spec));
+        // The second burst of a vortex, which the whole team deals.
+        feed(&mut recorder, 1.5, gadget(0xa030_0500, VORTEX, TEAM));
+        let spec = HitSpec {
+            element: 5,
+            ability: Some((0xa030_0500, 1, 360467)),
+            contributors: vec![VESNA_ENTITY],
+            ..HitSpec::by(VESNA_ENTITY)
+        };
+        feed(&mut recorder, 2.0, hit(spec));
+
+        let rows = hits(&mut recorder);
+        assert_eq!(rows[0].talents, ["s2.p7", "a1.p3"]);
+        assert_eq!(
+            rows[0].what,
+            "Windborne Sword Lv. 3 Spirit Blade Stellar Swirl DMG"
+        );
+        assert_eq!(rows[0].tags, ["Vesna_Elemental_Art_C_Sword_Star"]);
+
+        assert!(rows[1].talents.is_empty());
+        assert_eq!(rows[1].tag.as_deref(), Some("StarSwirlIceDamage"));
+        assert_eq!(rows[1].tags, ["StarSwirl_Ice_Burst_02"]);
+        assert_eq!(rows[1].what, "Stellar Swirl vortex (level 2) (team)");
+        assert_eq!(rows[1].contributors, [VESNA]);
+    }
+
+    #[test]
+    fn a_hit_the_table_does_not_know_is_still_counted_under_the_best_name_there_is() {
+        let mut recorder = recorder();
+        feed(&mut recorder, 0.0, cast(ZIBAI_ENTITY, 11262));
+        // An ability nothing is known of.
+        let spec = HitSpec {
+            damage: 300.0,
+            ability: Some((ZIBAI_ENTITY, 99, 7)),
+            ..HitSpec::by(ZIBAI_ENTITY)
+        };
+        feed(&mut recorder, 1.0, hit(spec));
+        feed(&mut recorder, 2.0, hit(normal(ZIBAI_ENTITY)));
+
+        let rows = hits(&mut recorder);
+        assert_eq!(rows[0].what, "Unknown hit");
+        assert_eq!(
+            rows[0].unresolved.as_deref(),
+            Some("entity kind 1 ability 99 /7")
+        );
+
+        let summary = Summary::of(recorder.rows());
+        assert_eq!((summary.hits, summary.damage), (2, 1300.0));
+        assert_eq!(summary.characters[0].character, "Zibai");
+        assert_eq!(summary.characters[0].skills.len(), 2);
+    }
+
+    #[test]
+    fn while_paused_nothing_is_kept_but_entities_are_still_followed() {
+        let mut recorder = recorder();
+        recorder.set_recording(false);
+        feed(&mut recorder, 0.0, cast(ZIBAI_ENTITY, 11261));
+        feed(&mut recorder, 0.5, hit(normal(ZIBAI_ENTITY)));
+        assert!(recorder.rows().is_empty());
+
+        recorder.set_recording(true);
+        feed(&mut recorder, 1.0, hit(normal(ZIBAI_ENTITY)));
+        let rows = recorder.rows().to_vec();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].character, "Zibai");
+    }
+
+    #[test]
+    fn a_new_connection_keeps_what_was_recorded_as_it_was() {
+        let mut recorder = recorder();
+        feed(&mut recorder, 0.0, cast(ZIBAI_ENTITY, 11261));
+        feed(&mut recorder, 0.5, hit(normal(ZIBAI_ENTITY)));
+
+        recorder.new_connection();
+        // The same entity id is another character's now.
+        feed(&mut recorder, 10.0, cast(ZIBAI_ENTITY, 11301));
+        feed(&mut recorder, 10.5, hit(normal(ZIBAI_ENTITY)));
+
+        let rows = hits(&mut recorder);
+        assert_eq!(
+            rows.iter().map(|row| row.avatar).collect::<Vec<_>>(),
+            [ZIBAI, LINNEA]
+        );
+
+        // And a recording tells the two apart.
+        let export: Value = serde_json::from_str(&recorder.export(None)).unwrap();
+        let avatars = export["avatars"].as_array().unwrap();
+        assert_eq!(avatars.len(), 2);
+        assert_ne!(avatars[0]["entity"], avatars[1]["entity"]);
+        assert_eq!(avatars[0]["skills"], json!([11261]));
+        assert_eq!(avatars[1]["skills"], json!([11301]));
+        assert_eq!(export["events"][1]["attacker"], avatars[0]["entity"]);
+        assert_eq!(export["events"][3]["attacker"], avatars[1]["entity"]);
+
+        recorder.clear();
+        assert!(recorder.rows().is_empty());
+    }
+
+    #[test]
+    fn a_recording_says_only_what_the_game_said() {
+        let mut recorder = recorder();
+        feed(&mut recorder, 5.0, cast(ZIBAI_ENTITY, 11262));
+        feed(
+            &mut recorder,
+            5.0,
+            announce(ZIBAI_ENTITY, 13, "Avatar_Zibai_ElementalArt_Extra"),
+        );
+        let spec = HitSpec {
+            damage: 79288.12,
+            ability: Some((ZIBAI_ENTITY, 13, 35371)),
+            ..HitSpec::by(ZIBAI_ENTITY)
+        };
+        feed(&mut recorder, 6.25, hit(spec));
+        // A summon's hit, the team's, and one nothing explains: all of them are in it.
+        feed(
+            &mut recorder,
+            6.5,
+            gadget(LINNEA_SUMMON, LINNEA_SUMMON_CONFIG, ZIBAI_ENTITY),
+        );
+        let spec = HitSpec {
+            crit: false,
+            ability: Some((LINNEA_SUMMON, 3, 163851)),
+            contributors: vec![ZIBAI_ENTITY],
+            ..HitSpec::by(LINNEA_SUMMON)
+        };
+        feed(&mut recorder, 7.0, hit(spec));
+        feed(&mut recorder, 8.0, hit(HitSpec::by(ZIBAI_ENTITY)));
+
+        // The summon is Linnea's kind, so the meter calls its hit by her talent.
+        let summoned = hits(&mut recorder)[1].what.clone();
+        assert!(summoned.starts_with("Linnea: ") && summoned.ends_with(" (team)"));
+
+        let export: Value = serde_json::from_str(&recorder.export(None)).unwrap();
+        assert_eq!(export["format"], "gi-rotation");
+        assert_eq!(export["version"], 2);
+        assert_eq!(export["game"], "7.2");
+        let entity = u64::from(ZIBAI_ENTITY);
+        assert_eq!(
+            export["avatars"],
+            json!([{"entity": entity, "skills": [11262],
+                    "abilities": [name_hash("Avatar_Zibai_ElementalArt_Extra")]}])
+        );
+        assert_eq!(
+            export["events"],
+            json!([
+                {"type": "cast", "t": 0.0, "entity": entity, "skill": 11262, "who": "Zibai"},
+                {"type": "hit", "t": 1.25, "attacker": entity, "damage": 79288.1, "crit": true,
+                 "element": "Geo", "ability": name_hash("Avatar_Zibai_ElementalArt_Extra"),
+                 "local": 35371, "who": "Zibai", "what": "Spirit Steed's Stride 1-Hit DMG"},
+                {"type": "hit", "t": 2.0, "attacker": entity, "damage": 1000.0, "crit": false,
+                 "element": "Geo", "gadget": LINNEA_SUMMON_CONFIG, "instance": 3, "local": 163851,
+                 "contributors": [entity], "who": "Zibai", "what": summoned},
+                {"type": "hit", "t": 3.0, "attacker": entity, "damage": 1000.0, "crit": true,
+                 "element": "Geo", "who": "Zibai", "what": "Unknown hit"},
+            ])
+        );
+
+        // A part of it: the times count from its first event.
+        let part: Value = serde_json::from_str(&recorder.export(Some(2..3))).unwrap();
+        assert_eq!(part["events"].as_array().unwrap().len(), 1);
+        assert_eq!(part["events"][0]["t"], 0.0);
+    }
+
+    #[test]
+    fn newer_game_data_names_the_current_fight_again() {
+        let mut recorder = recorder();
+        feed(&mut recorder, 0.0, cast(ZIBAI_ENTITY, 11261));
+        feed(&mut recorder, 1.0, hit(normal(ZIBAI_ENTITY)));
+        assert_eq!(hits(&mut recorder)[0].what, "1-Hit DMG");
+
+        // A table that knows nothing: the hit keeps its number and loses its name.
+        let empty =
+            r#"{"revision": "none", "avatars": {}, "skills": {}, "abilities": {}, "gadgets": {}}"#;
+        recorder.set_data(Data {
+            serial: 99,
+            profile: Profile::load().unwrap(),
+            table: HitTable::from_json(empty).unwrap(),
+        });
+        let rows = hits(&mut recorder);
+        assert_eq!(
+            (rows[0].what.as_str(), rows[0].damage),
+            ("Unknown hit", 1000.0)
+        );
+        assert_eq!(recorder.data_serial(), 99);
+    }
+
+    #[test]
+    fn left_recording_the_oldest_events_go() {
+        let mut recorder = recorder();
+        for index in 0..=MAX_EVENTS {
+            let event = Event::Cast {
+                entity: ZIBAI_ENTITY,
+                skill: 11261,
+            };
+            recorder.keep(index as f64, event);
+            // Rows are made as the window draws: some before the oldest go, some after.
+            if index % 30_000 == 0 {
+                recorder.rows();
+            }
+        }
+
+        let dropped = MAX_EVENTS / 10;
+        let rows = recorder.rows();
+        assert_eq!(rows.len(), MAX_EVENTS - dropped + 1);
+        assert_eq!(rows[0].t, dropped as f64);
+        assert_eq!(rows[rows.len() - 1].t, MAX_EVENTS as f64);
+    }
+}
