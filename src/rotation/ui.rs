@@ -217,9 +217,7 @@ impl RotationUi {
 
         if !self.compact {
             ui.separator();
-            egui::CollapsingHeader::new("Hits")
-                .default_open(true)
-                .show(ui, |ui| hit_table(ui, rows));
+            hit_table(ui, rows);
         }
     }
 
@@ -552,12 +550,16 @@ mod tests {
                 "3 hits",
                 "Zibai   3.5k   87.5%   1.4k dps   crit 100%",
                 "Linnea   500   12.5%   200 dps   crit 100%",
-                // The hits themselves.
+                // The hits themselves, under the titles of their columns.
+                "Time",
+                "Element",
                 "1-Hit DMG",
                 "0.00",
                 "2.50",
             ],
         );
+        // They are always there: no heading to fold them under.
+        assert!(!text.contains("Hits"), "{text}");
         // A character's kinds of hits are listed when asked for.
         assert!(!text.contains("Highest"), "{text}");
     }
