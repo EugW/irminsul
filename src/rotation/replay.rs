@@ -115,13 +115,16 @@ fn replay(file: &[u8]) -> Replayed {
             match sniffer.receive_packet(repaired.frame) {
                 Some(GamePacket::Commands(commands)) => {
                     for command in commands {
+                        let body = &command.proto_data[usize::from(command.header_len)..];
                         if repaired.direction == Direction::Sent {
-                            let body = &command.proto_data[usize::from(command.header_len)..];
                             recorder.on_command(command.command_id, body, record.seconds);
-                        } else if let Some(listed) = matches_avatar_packet(&command) {
-                            avatars = avatars.max(listed.len());
-                        } else if let Some(listed) = matches_item_packet(&command) {
-                            items = items.max(listed.len());
+                        } else {
+                            recorder.on_server_command(command.command_id, body);
+                            if let Some(listed) = matches_avatar_packet(&command) {
+                                avatars = avatars.max(listed.len());
+                            } else if let Some(listed) = matches_item_packet(&command) {
+                                items = items.max(listed.len());
+                            }
                         }
                     }
                 }

@@ -42,6 +42,38 @@ pub enum Scene {
     Level,
 }
 
+/// An elemental reaction that modifies this hit's own damage (not a separate reaction hit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HitReaction {
+    Melt,
+    Vaporize,
+    Aggravate,
+    Spread,
+}
+
+impl HitReaction {
+    /// From the game's `ElementReactionType` on an `AttackResult`.
+    pub fn from_game(code: u32) -> Option<Self> {
+        match code {
+            2 => Some(Self::Vaporize),
+            7 => Some(Self::Melt),
+            34 => Some(Self::Aggravate),
+            35 => Some(Self::Spread),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Melt => "Melt",
+            Self::Vaporize => "Vaporize",
+            Self::Aggravate => "Aggravate",
+            Self::Spread => "Spread",
+        }
+    }
+}
+
 /// What made a hit, as far as the traffic alone says. Every variant has its own field names,
 /// and in a recording they are the hit's own fields.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -68,6 +100,8 @@ pub enum Origin {
     /// An ability of an entity of a kind nothing is known of, by the number of the kind.
     Other {
         caster: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caster_entity: Option<u64>,
         instance: u32,
         local: u32,
     },
@@ -93,6 +127,7 @@ impl Origin {
                 caster,
                 instance,
                 local,
+                ..
             } => format!("entity kind {caster} ability {instance} /{local}"),
         }
     }
@@ -118,6 +153,8 @@ pub struct Hit {
     pub crit: bool,
     /// The game's element id; see `ELEMENTS`.
     pub element: u32,
+    /// Amplifying or additive reaction that modified this hit (Melt, Vaporize, Aggravate, Spread).
+    pub reaction: Option<HitReaction>,
     source: Source,
     contributors: Vec<u32>,
 }
@@ -242,6 +279,100 @@ impl Tracker {
         events
     }
 
+    /// A server to client command: learns avatar abilities the server synced directly (when the
+    /// client does not send `add_ability` invokes for already-initialized entities).
+    pub fn on_server_command(&mut self, cmd_id: u16, body: &[u8]) {
+        if self.profile.server_abilities.is_none() {
+            return;
+        }
+        let Some(message) = Message::parse(body) else {
+            return;
+        };
+        if cmd_id != self.profile.union.cmd {
+            self.on_server_single(cmd_id, &message);
+            return;
+        }
+
+        let union = self.profile.union.clone();
+        for entry in message.messages(union.entry) {
+            let cmd_id = entry
+                .varint(union.cmd_id)
+                .and_then(|id| u16::try_from(id).ok());
+            let body = Message::parse(entry.bytes(union.body).unwrap_or(&[]));
+            if let (Some(cmd_id), Some(message)) = (cmd_id, body) {
+                self.on_server_single(cmd_id, &message);
+            }
+        }
+    }
+
+    fn on_server_single(&mut self, cmd_id: u16, message: &Message) {
+        let Some(server) = self.profile.server_abilities.clone() else {
+            return;
+        };
+        let name_hash = self.profile.ability_invoke.name_hash;
+
+        if cmd_id == server.team_cmd {
+            for avatar in message.messages(server.team_avatar) {
+                let Some(entity) = avatar.uint32(server.team_entity) else {
+                    continue;
+                };
+                if let Some(block) = avatar.message(server.control_block) {
+                    for embryo in block.messages(server.embryo) {
+                        if let (Some(instance), Some(name)) = (
+                            embryo.uint32(server.embryo_id),
+                            embryo.fixed32(server.embryo_hash),
+                        ) {
+                            self.record_ability(entity, instance, name);
+                        }
+                    }
+                }
+                if let Some(sync) = avatar.message(server.sync_state) {
+                    self.read_applied_abilities(entity, &sync, &server, name_hash);
+                }
+            }
+        } else if cmd_id == server.appear_cmd {
+            for info in message.messages(server.appear_entity_list) {
+                let Some(entity) = info.uint32(server.appear_entity_id) else {
+                    continue;
+                };
+                if entity_type(entity) != ENTITY_AVATAR {
+                    continue;
+                }
+                if let Some(sync) = info
+                    .message(server.appear_ability_wrapper)
+                    .and_then(|wrapper| wrapper.message(server.appear_sync_state))
+                {
+                    self.read_applied_abilities(entity, &sync, &server, name_hash);
+                }
+            }
+        }
+    }
+
+    fn read_applied_abilities(
+        &mut self,
+        entity: u32,
+        sync: &Message,
+        server: &super::profile::ServerAbilities,
+        name_hash: u32,
+    ) {
+        for applied in sync.messages(server.applied_ability) {
+            let name = applied
+                .message(server.applied_name)
+                .and_then(|name| name.uint32(name_hash));
+            if let (Some(instance), Some(name)) =
+                (applied.uint32(server.applied_instance), name)
+            {
+                self.record_ability(entity, instance, name);
+            }
+        }
+    }
+
+    fn record_ability(&mut self, entity: u32, instance: u32, name: u32) {
+        if self.abilities.insert((entity, instance), name) != Some(name) {
+            self.revision += 1;
+        }
+    }
+
     fn on_single(&mut self, cmd_id: u16, message: &Message, events: &mut Vec<Event>) {
         let profile = &self.profile;
         if cmd_id == profile.skill_cast.cmd {
@@ -312,11 +443,22 @@ impl Tracker {
             },
         };
 
+        let reaction = attack
+            .uint32(result.amplify_reaction)
+            .filter(|code| *code != 0)
+            .or_else(|| {
+                attack
+                    .uint32(result.addhurt_reaction)
+                    .filter(|code| *code != 0)
+            })
+            .and_then(HitReaction::from_game);
+
         Some(Hit {
             attacker,
             damage,
             crit: attack.varint(result.crit).unwrap_or(0) != 0,
             element: attack.uint32(result.element).unwrap_or(0),
+            reaction,
             source,
             contributors: attack
                 .packed_varints(result.contributors)
@@ -365,9 +507,7 @@ impl Tracker {
             return;
         };
 
-        if self.abilities.insert((entity, instance), name) != Some(name) {
-            self.revision += 1;
-        }
+        self.record_ability(entity, instance, name);
     }
 
     /// Follows a summon or projectile back to whatever created it, normally an avatar.
@@ -441,6 +581,7 @@ impl Tracker {
                     },
                     kind => Origin::Other {
                         caster: kind,
+                        caster_entity: Some(self.unique(caster)),
                         instance,
                         local,
                     },
@@ -485,7 +626,7 @@ impl Tracker {
 /// Commands as the 7.2 client sends them (data/rotation_profile.json), for tests.
 #[cfg(test)]
 pub mod testing {
-    use super::super::wire::build::{bytes, float, varint, varint_bytes};
+    use super::super::wire::build::{bytes, fixed32, float, varint, varint_bytes};
 
     pub const MONSTER: u32 = 0x1000_001f;
 
@@ -529,12 +670,61 @@ pub mod testing {
         )
     }
 
+    /// `SceneTeamUpdateNotify` (1144), with each avatar's `(entity, embryos, applied)`.
+    pub fn team_update(
+        avatars: &[(u32, &[(u32, &str)], &[(u32, &str)])],
+    ) -> (u16, Vec<u8>) {
+        let mut body = Vec::new();
+        for &(entity, embryos, applied) in avatars {
+            let mut avatar = varint(9, entity.into());
+            if !embryos.is_empty() {
+                let mut block = Vec::new();
+                for &(id, name) in embryos {
+                    let embryo = [varint(1, id.into()), fixed32(2, name_hash(name))].concat();
+                    block.extend(bytes(1, &embryo));
+                }
+                avatar.extend(bytes(4, &block));
+            }
+            if !applied.is_empty() {
+                let mut sync = varint(1, 1);
+                for &(instance, name) in applied {
+                    let entry = [
+                        bytes(1, &varint(2, name_hash(name).into())),
+                        varint(4, instance.into()),
+                    ]
+                    .concat();
+                    sync.extend(bytes(3, &entry));
+                }
+                avatar.extend(bytes(8, &sync));
+            }
+            body.extend(bytes(5, &avatar));
+        }
+        (1144, body)
+    }
+
+    /// `SceneEntityAppearNotify` (4469) for one entity and its `applied_abilities`.
+    pub fn entity_appear(entity: u32, applied: &[(u32, &str)]) -> (u16, Vec<u8>) {
+        let mut sync = varint(1, 1);
+        for &(instance, name) in applied {
+            let entry = [
+                bytes(1, &varint(2, name_hash(name).into())),
+                varint(4, instance.into()),
+            ]
+            .concat();
+            sync.extend(bytes(3, &entry));
+        }
+        let info = [varint(2, entity.into()), bytes(21, &bytes(1, &sync))].concat();
+        (4469, bytes(2, &info))
+    }
+
     pub struct HitSpec {
         pub attacker: u32,
         pub target: u32,
         pub damage: f32,
         pub crit: bool,
         pub element: u64,
+        /// Game `ElementReactionType` on the hit (2 = Vaporize, 7 = Melt, 34 = Aggravate, 35 = Spread).
+        pub reaction: u32,
         /// (caster, instance, local id)
         pub ability: Option<(u32, u32, u32)>,
         pub anim_event: Option<&'static str>,
@@ -550,6 +740,7 @@ pub mod testing {
                 damage: 1000.0,
                 crit: true,
                 element: 8,
+                reaction: 0,
                 ability: None,
                 anim_event: None,
                 contributors: Vec::new(),
@@ -567,6 +758,10 @@ pub mod testing {
         .concat();
         if spec.crit {
             attack.extend(varint(7, 1));
+        }
+        if spec.reaction != 0 {
+            attack.extend(varint(592, spec.reaction.into()));
+            attack.extend(varint(1612, spec.reaction.into()));
         }
         if let Some((caster, instance, local_id)) = spec.ability {
             let identifier = [
@@ -693,6 +888,7 @@ mod tests {
                 0x4800_0001,
                 Origin::Other {
                     caster: 9,
+                    caster_entity: Some(0x4800_0001),
                     instance: 14,
                     local: 65539,
                 },
@@ -785,10 +981,98 @@ mod tests {
             after.origin,
             Some(Origin::Other {
                 caster: ENTITY_AVATAR,
+                caster_entity: Some((1u64 << 32) | u64::from(AVATAR)),
                 instance: 13,
                 local: 7
             })
         );
         assert!(tracker.avatars().is_empty());
+    }
+
+    #[test]
+    fn a_hit_carries_its_amplifying_or_additive_reaction() {
+        let mut tracker = tracker();
+        for (code, expected) in [
+            (0, None),
+            (2, Some(HitReaction::Vaporize)),
+            (7, Some(HitReaction::Melt)),
+            (34, Some(HitReaction::Aggravate)),
+            (35, Some(HitReaction::Spread)),
+            (99, None),
+        ] {
+            let events = feed(
+                &mut tracker,
+                hit(HitSpec {
+                    reaction: code,
+                    ..HitSpec::by(AVATAR)
+                }),
+            );
+            let Event::Hit(hit) = &events[0] else {
+                panic!("expected a hit");
+            };
+            assert_eq!(hit.reaction, expected, "reaction code {code}");
+        }
+    }
+
+    #[test]
+    fn server_team_and_appear_commands_teach_avatar_abilities() {
+        let mut tracker = tracker();
+        let other_avatar: u32 = 0x0800_0006;
+
+        // `SceneTeamUpdateNotify` (1144): embryos on one avatar, applied_abilities on another.
+        let (cmd, body) = team_update(&[
+            (AVATAR, &[(18, "Avatar_Embryo_Ability")], &[]),
+            (other_avatar, &[], &[(37, "Avatar_Applied_Ability")]),
+        ]);
+        tracker.on_server_command(cmd, &body);
+
+        // `SceneEntityAppearNotify` (4469) batched in a union: avatar is learned, summon is not.
+        let (cmd, body) = union(&[
+            entity_appear(AVATAR, &[(19, "Avatar_Appear_Ability")]),
+            entity_appear(SUMMON, &[(1, "Summon_Ignored_Ability")]),
+        ]);
+        tracker.on_server_command(cmd, &body);
+
+        // Compressed / non-protobuf server bytes are ignored cleanly.
+        tracker.on_server_command(24007, &[0x51, 0x9a, 0x30, 0x77, 0xff]);
+
+        for (caster, instance, name) in [
+            (AVATAR, 18, "Avatar_Embryo_Ability"),
+            (AVATAR, 19, "Avatar_Appear_Ability"),
+            (other_avatar, 37, "Avatar_Applied_Ability"),
+        ] {
+            let seen = only_hit(
+                &mut tracker,
+                HitSpec {
+                    ability: Some((caster, instance, 529)),
+                    ..HitSpec::by(caster)
+                },
+            );
+            assert_eq!(
+                seen.origin,
+                Some(Origin::Ability {
+                    ability: name_hash(name),
+                    local: 529,
+                })
+            );
+        }
+
+        // The summon was not added to `abilities`, so its hits still fall through to `Gadget`.
+        feed(&mut tracker, gadget(SUMMON, 41130001, AVATAR));
+        let seen = only_hit(
+            &mut tracker,
+            HitSpec {
+                ability: Some((SUMMON, 1, 529)),
+                ..HitSpec::by(SUMMON)
+            },
+        );
+        assert_eq!(
+            seen.origin,
+            Some(Origin::Gadget {
+                gadget: 41130001,
+                instance: 1,
+                local: 529,
+            })
+        );
     }
 }

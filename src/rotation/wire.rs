@@ -93,6 +93,13 @@ impl<'a> Message<'a> {
         }
     }
 
+    pub fn fixed32(&self, number: u32) -> Option<u32> {
+        match self.first(number)? {
+            Value::Fixed32(bytes) => Some(u32::from_le_bytes(bytes)),
+            _ => None,
+        }
+    }
+
     pub fn bytes(&self, number: u32) -> Option<&'a [u8]> {
         match self.first(number)? {
             Value::Bytes(bytes) => Some(bytes),
@@ -168,6 +175,14 @@ pub mod build {
         ]
         .concat()
     }
+
+    pub fn fixed32(number: u32, value: u32) -> Vec<u8> {
+        [
+            varint_bytes(u64::from(number) << 3 | 5),
+            value.to_le_bytes().to_vec(),
+        ]
+        .concat()
+    }
 }
 
 #[cfg(test)]
@@ -180,6 +195,7 @@ mod tests {
         let buf = [
             build::varint(3, 300),
             build::float(6, 12345.5),
+            build::fixed32(7, 0x1234_5678),
             build::bytes(14, &inner),
             build::bytes(14, &build::varint(1, 8)),
             build::bytes(
@@ -192,6 +208,7 @@ mod tests {
         let message = Message::parse(&buf).unwrap();
         assert_eq!(message.varint(3), Some(300));
         assert_eq!(message.float(6), Some(12345.5));
+        assert_eq!(message.fixed32(7), Some(0x1234_5678));
         assert_eq!(message.message(14).unwrap().varint(1), Some(7));
         assert_eq!(message.message(14).unwrap().float(2), Some(1.5));
         let repeated: Vec<_> = message.messages(14).map(|item| item.varint(1)).collect();

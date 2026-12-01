@@ -186,16 +186,19 @@ impl Monitor {
                 }
             }
 
-            // Hits are decided by the client: the rotation recorder reads what it sends.
-            if direction == Direction::Sent
-                && let Some(body) = command.proto_data.get(usize::from(command.header_len)..)
+            // Hits are decided by the client, while the server can sync already-initialized avatar
+            // abilities (e.g. on a warm relog) without the client announcing them again.
+            if let Some(body) = command.proto_data.get(usize::from(command.header_len)..)
                 && let Some(recorder) = rotation::recorder().as_mut()
             {
-                recorder.on_command(
-                    command.command_id,
-                    body,
-                    self.started.elapsed().as_secs_f64(),
-                );
+                match direction {
+                    Direction::Sent => recorder.on_command(
+                        command.command_id,
+                        body,
+                        self.started.elapsed().as_secs_f64(),
+                    ),
+                    Direction::Received => recorder.on_server_command(command.command_id, body),
+                }
             }
 
             if let Some(items) = matches_item_packet(&command) {
