@@ -123,6 +123,11 @@ impl Recorder {
         }
     }
 
+    /// A server to client command: learns avatar abilities synced directly by the server.
+    pub fn on_server_command(&mut self, cmd_id: u16, body: &[u8]) {
+        self.tracker.on_server_command(cmd_id, body);
+    }
+
     fn keep(&mut self, t: f64, event: Event) {
         if !self.recording {
             return;
@@ -208,6 +213,9 @@ impl Recorder {
                     item["damage"] = json!((f64::from(hit.damage) * 10.0).round() / 10.0);
                     item["crit"] = json!(hit.crit);
                     item["element"] = json!(hit.element_name());
+                    if let Some(reaction) = hit.reaction {
+                        item["reaction"] = json!(reaction);
+                    }
                     if !seen.contributors.is_empty() {
                         item["contributors"] = json!(seen.contributors);
                     }
@@ -823,5 +831,92 @@ mod tests {
         assert_eq!(rows.len(), MAX_EVENTS - dropped + 1);
         assert_eq!(rows[0].t, dropped as f64);
         assert_eq!(rows[rows.len() - 1].t, MAX_EVENTS as f64);
+    }
+
+    #[test]
+    fn a_hit_reaction_is_kept_on_the_row_and_in_the_recording() {
+        use super::super::events::HitReaction;
+
+        let mut recorder = recorder();
+        feed(&mut recorder, 0.0, cast(NICOLE_ENTITY, 11311));
+        for (t, element, reaction) in [
+            (1.0, 5, 7),
+            (2.0, 1, 2),
+            (3.0, 4, 34),
+            (4.0, 3, 35),
+            (5.0, 1, 0),
+        ] {
+            feed(
+                &mut recorder,
+                t,
+                hit(HitSpec {
+                    element,
+                    reaction,
+                    ..normal(NICOLE_ENTITY)
+                }),
+            );
+        }
+
+        let rows = hits(&mut recorder);
+        assert_eq!(
+            rows.iter().map(|row| row.reaction).collect::<Vec<_>>(),
+            [
+                Some(HitReaction::Melt),
+                Some(HitReaction::Vaporize),
+                Some(HitReaction::Aggravate),
+                Some(HitReaction::Spread),
+                None,
+            ]
+        );
+
+        let export: Value = serde_json::from_str(&recorder.export()).unwrap();
+        let exported_hits: Vec<_> = export["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["type"] == "hit")
+            .collect();
+        assert_eq!(exported_hits[0]["reaction"], "melt");
+        assert_eq!(exported_hits[1]["reaction"], "vaporize");
+        assert_eq!(exported_hits[2]["reaction"], "aggravate");
+        assert_eq!(exported_hits[3]["reaction"], "spread");
+        assert!(exported_hits[4].get("reaction").is_none());
+    }
+
+    #[test]
+    fn abilities_synced_from_the_server_name_hits_without_client_announcements() {
+        let mut recorder = recorder();
+        let (cmd, body) = team_update(&[(
+            NICOLE_ENTITY,
+            &[(18, "Avatar_Nicole_Attack01")],
+            &[(37, "Avatar_Nicole_Constellation_2")],
+        )]);
+        recorder.on_server_command(cmd, &body);
+        let (cmd, body) = entity_appear(NICOLE_ENTITY, &[(19, "Avatar_Nicole_Attack02")]);
+        recorder.on_server_command(cmd, &body);
+
+        for (t, instance, local) in [(1.0, 18, 529), (2.0, 37, 35331), (3.0, 19, 529)] {
+            feed(
+                &mut recorder,
+                t,
+                hit(HitSpec {
+                    element: 1,
+                    ability: Some((NICOLE_ENTITY, instance, local)),
+                    ..HitSpec::by(NICOLE_ENTITY)
+                }),
+            );
+        }
+
+        let rows = hits(&mut recorder);
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.avatar, row.talents.clone(), row.unresolved.is_none()))
+                .collect::<Vec<_>>(),
+            [
+                (NICOLE, vec!["s1.p1".to_owned()], true),
+                (NICOLE, vec!["c1.p1".to_owned()], true),
+                (NICOLE, vec!["s1.p2".to_owned()], true),
+            ]
+        );
     }
 }

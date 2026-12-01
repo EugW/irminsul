@@ -375,7 +375,7 @@ fn hit_table(ui: &mut egui::Ui, rows: &[Row]) {
         .column(Column::exact(96.))
         .column(Column::remainder().clip(true))
         .column(Column::exact(86.))
-        .column(Column::exact(62.))
+        .column(Column::exact(108.))
         .header(18., |mut header| {
             for title in ["Time", "Character", "Hit", "Damage", "Element"] {
                 header.col(|ui| {
@@ -421,7 +421,10 @@ fn hit_table(ui: &mut egui::Ui, rows: &[Row]) {
                     });
                 });
                 table_row.col(|ui| {
-                    ui.label(row.element);
+                    match row.reaction {
+                        Some(reaction) => ui.label(format!("{} ({})", row.element, reaction.name())),
+                        None => ui.label(row.element),
+                    };
                 });
             });
         });
@@ -620,5 +623,22 @@ mod tests {
             window.show(ctx);
         });
         assert_shows(&text, &["Damage Meter", "No hits yet"]);
+    }
+
+    #[test]
+    fn a_hit_reaction_is_shown_alongside_its_element() {
+        let mut recorder = played();
+        feed(
+            &mut recorder,
+            4.0,
+            hit(HitSpec {
+                element: 5,
+                reaction: 7,
+                anim_event: Some("ATK01"),
+                ..HitSpec::by(ZIBAI_ENTITY)
+            }),
+        );
+        let text = window_text(&mut RotationUi::default(), &mut recorder);
+        assert_shows(&text, &["Cryo (Melt)"]);
     }
 }

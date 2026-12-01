@@ -60,6 +60,11 @@ pub struct AttackResult {
     pub ability: u32,
     pub damage: u32,
     pub anim_event_hash: u32,
+    /// Amplifying or additive reaction on this hit (Vaporize, Melt, Aggravate, Spread).
+    #[serde(default)]
+    pub amplify_reaction: u32,
+    #[serde(default)]
+    pub addhurt_reaction: u32,
     /// Packed entity ids, only on reaction damage the team deals together.
     pub contributors: u32,
 }
@@ -90,6 +95,29 @@ pub struct AbilityInvoke {
     pub name_hash: u32,
 }
 
+/// Server to client commands that list an avatar's abilities when the client does not announce
+/// them itself (for instance, when re-entering a warm session): `SceneTeamUpdateNotify` (all
+/// party avatars) and `SceneEntityAppearNotify` (an avatar appearing on field).
+#[derive(Clone, Debug, Deserialize)]
+pub struct ServerAbilities {
+    pub team_cmd: u16,
+    pub team_avatar: u32,
+    pub team_entity: u32,
+    pub control_block: u32,
+    pub embryo: u32,
+    pub embryo_id: u32,
+    pub embryo_hash: u32,
+    pub sync_state: u32,
+    pub appear_cmd: u16,
+    pub appear_entity_list: u32,
+    pub appear_entity_id: u32,
+    pub appear_ability_wrapper: u32,
+    pub appear_sync_state: u32,
+    pub applied_ability: u32,
+    pub applied_name: u32,
+    pub applied_instance: u32,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Profile {
     /// The game version the numbers were found in.
@@ -101,6 +129,8 @@ pub struct Profile {
     pub attack_result: AttackResult,
     pub ability: Ability,
     pub ability_invoke: AbilityInvoke,
+    #[serde(default)]
+    pub server_abilities: Option<ServerAbilities>,
 }
 
 impl Profile {

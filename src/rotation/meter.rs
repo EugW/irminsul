@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::events::{AvatarFacts, Event, Origin, Scene, Seen};
+use super::events::{AvatarFacts, Event, HitReaction, Origin, Scene, Seen};
 use super::table::{Attack, HitTable};
 
 /// Gadget types whose abilities turned out not to be numbered from 1 are tried up to here.
@@ -99,6 +99,7 @@ pub struct Row {
     pub damage: f32,
     pub crit: bool,
     pub element: &'static str,
+    pub reaction: Option<HitReaction>,
     /// The talent parameters that scale the hit, e.g. `s2.p1`.
     pub talents: Vec<String>,
     /// The character whose talents those are, when another character dealt the hit; 0 when
@@ -237,6 +238,7 @@ impl<'a> Names<'a> {
                     damage: 0.0,
                     crit: false,
                     element: "",
+                    reaction: None,
                     talents: Vec::new(),
                     talents_of: 0,
                     tag: None,
@@ -321,6 +323,7 @@ impl<'a> Names<'a> {
             damage: hit.damage,
             crit: hit.crit,
             element: hit.element_name(),
+            reaction: hit.reaction,
             talents: talents.to_vec(),
             talents_of: talents_of.unwrap_or(0),
             tag: attack.and_then(|attack| attack.tag.clone()),
@@ -467,6 +470,7 @@ mod tests {
             damage,
             crit,
             element: "",
+            reaction: None,
             talents: Vec::new(),
             talents_of: 0,
             tag: None,
