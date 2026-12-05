@@ -528,9 +528,7 @@ impl Tracker {
                 if entity_type(entity) != ENTITY_AVATAR {
                     continue;
                 }
-                if let Some(vision) = vision
-                    && (vision == server.vision_replace || self.active_avatar.is_none())
-                {
+                if vision == Some(server.vision_replace) {
                     self.record_active_avatar(entity, telemetry);
                 }
                 if let Some(sync) = info
@@ -588,9 +586,10 @@ impl Tracker {
                 self.gadgets.insert(entity, (config, owner));
             }
         } else if cmd_id == profile.combat_invoke.cmd {
-            if let Some(hit) = self.read_hit(message) {
-                self.note_gadget_hit(&hit);
-                tracked.push(Tracked::Event(Event::Hit(hit)));
+            let entry_field = profile.combat_invoke.entry;
+            let entries: Vec<_> = message.messages(entry_field).collect();
+            for entry in entries {
+                self.on_combat_invoke(&entry, tracked);
             }
         } else if cmd_id == profile.ability_invoke.cmd {
             if let Some(entry) = message.message(profile.ability_invoke.entry) {
@@ -604,14 +603,36 @@ impl Tracker {
         }
     }
 
-    fn read_hit(&self, message: &Message) -> Option<Hit> {
+    fn on_combat_invoke(&mut self, entry: &Message, tracked: &mut Vec<Tracked>) {
+        let invoke = &self.profile.combat_invoke;
+        let Some(kind) = entry.varint(invoke.kind) else {
+            return;
+        };
+        if kind == invoke.being_hit {
+            if let Some(hit) = self.read_hit_entry(entry) {
+                self.note_gadget_hit(&hit);
+                tracked.push(Tracked::Event(Event::Hit(hit)));
+            }
+        } else if invoke.animator_state != 0
+            && invoke.animator_entity != 0
+            && kind == invoke.animator_state
+            && let Some(entity) = entry
+                .message(invoke.data)
+                .and_then(|data| data.uint32(invoke.animator_entity))
+            && entity_type(entity) == ENTITY_AVATAR
+            && self.active_avatar != Some(entity)
+        {
+            self.active_avatar = Some(entity);
+            tracked.push(Tracked::Telemetry(TelemetryEvent::Switch {
+                entity: self.unique(entity),
+            }));
+        }
+    }
+
+    fn read_hit_entry(&self, entry: &Message) -> Option<Hit> {
         let invoke = &self.profile.combat_invoke;
         let result = &self.profile.attack_result;
 
-        let entry = message.message(invoke.entry)?;
-        if entry.varint(invoke.kind) != Some(invoke.being_hit) {
-            return None;
-        }
         let attack = entry.message(invoke.data)?.message(invoke.attack_result)?;
         let attacker = attack.uint32(result.attacker)?;
         let damage = attack.float(result.damage)?;
@@ -1128,6 +1149,12 @@ pub mod testing {
         (4469, bytes(2, &info))
     }
 
+    /// `CombatInvocationsNotify` (5791) reporting an avatar animator state change (`kind = 7`).
+    pub fn animator_state(entity: u32) -> (u16, Vec<u8>) {
+        let entry = [varint(6, 7), bytes(8, &varint(1, entity.into()))].concat();
+        (5791, bytes(14, &entry))
+    }
+
     /// `SceneEntityAppearNotify` (4469) with an explicit `VisionType` (e.g. 3 = `VISION_REPLACE`).
     pub fn entity_switch(entity: u32, vision: u64) -> (u16, Vec<u8>) {
         let info = varint(2, entity.into());
@@ -1584,16 +1611,19 @@ mod tests {
         const TEAM: u32 = 0x4800_0001;
         let mut tracker = tracker();
 
-        // Active avatar switches via SceneEntityAppearNotify (4469): initial appear sets active,
-        // repeated appear deduplicates, VISION_REPLACE (3) switches, non-avatar is ignored.
+        // Active avatar switches: non-replace 4469 spawns (e.g. Hallworld/co-op vision=9) are
+        // ignored; client-side CombatInvoke animator_state (kind=7) and server VISION_REPLACE (3)
+        // both track switches and deduplicate repeats.
         let (cmd, body) = entity_switch(AVATAR, 9);
+        assert!(tracker.on_server_command(cmd, &body).is_empty());
         assert_eq!(
-            tracker.on_server_command(cmd, &body),
+            feed_telemetry(&mut tracker, animator_state(AVATAR)),
             [TelemetryEvent::Switch {
                 entity: u64::from(AVATAR)
             }]
         );
-        assert!(tracker.on_server_command(cmd, &body).is_empty());
+        assert!(feed_telemetry(&mut tracker, animator_state(AVATAR)).is_empty());
+        assert!(feed_telemetry(&mut tracker, animator_state(MONSTER)).is_empty());
         let (cmd, body) = entity_switch(MONSTER, 3);
         assert!(tracker.on_server_command(cmd, &body).is_empty());
         let (cmd, body) = entity_switch(OTHER, 3);
@@ -1603,6 +1633,7 @@ mod tests {
                 entity: u64::from(OTHER)
             }]
         );
+        assert!(tracker.on_server_command(cmd, &body).is_empty());
 
         // Announced abilities + gadget ownership.
         feed(&mut tracker, announce(AVATAR, 5, "Avatar_Nicole_ElementalArt"));

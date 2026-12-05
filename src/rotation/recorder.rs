@@ -1236,8 +1236,7 @@ mod tests {
             announce(SANDRONE_ENTITY, 11, "Avatar_MarionetteNew_ElementalArt"),
         );
         feed(&mut recorder, 0.0, announce(TEAM, 2, "Relic_6.6_Nicole"));
-        let (cmd, body) = entity_switch(NICOLE_ENTITY, 9);
-        recorder.on_server_command(cmd, &body, 0.5);
+        feed(&mut recorder, 0.5, animator_state(NICOLE_ENTITY));
         feed(
             &mut recorder,
             1.0,

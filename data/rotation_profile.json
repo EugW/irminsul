@@ -3,7 +3,7 @@
   "union": {"cmd": 24007, "entry": 12, "cmd_id": 2, "body": 14},
   "skill_cast": {"cmd": 21893, "caster": 13, "skill": 14},
   "gadget_create": {"cmd": 3100, "entity": 7, "config": 9, "owner": 2},
-  "combat_invoke": {"cmd": 5791, "entry": 14, "kind": 6, "data": 8, "being_hit": 1, "attack_result": 12},
+  "combat_invoke": {"cmd": 5791, "entry": 14, "kind": 6, "data": 8, "being_hit": 1, "attack_result": 12, "animator_state": 7, "animator_entity": 1},
   "attack_result": {
     "attacker": 1,
     "element": 2,

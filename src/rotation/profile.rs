@@ -41,6 +41,7 @@ pub struct GadgetCreate {
 }
 
 /// One combat event; a hit is the `being_hit` kind, its data an EvtBeingHitInfo.
+/// `animator_state` on an avatar entity signals the player's own on-field character in client traffic.
 #[derive(Clone, Debug, Deserialize)]
 pub struct CombatInvoke {
     pub cmd: u16,
@@ -49,6 +50,10 @@ pub struct CombatInvoke {
     pub data: u32,
     pub being_hit: u64,
     pub attack_result: u32,
+    #[serde(default)]
+    pub animator_state: u64,
+    #[serde(default)]
+    pub animator_entity: u32,
 }
 
 #[derive(Clone, Debug, Deserialize)]
