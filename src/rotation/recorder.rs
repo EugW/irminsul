@@ -6,12 +6,15 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use super::builds::{
+    self, EnemyExport, LiveAvatar, PartyMemberExport, PlayerBuilds,
+};
 use super::data::Data;
 use super::events::{
     ActiveModSnapshot, AvatarFacts, Event, GfvAction, GfvSnapshot, InitialSnapshot, ModAction,
     Seen, Target, TelemetryEvent, Tracked, Tracker,
 };
-use super::meter::{Names, Row, RowKind};
+use super::meter::{self, Names, Row, RowKind};
 use super::table::HitTable;
 
 /// The most hits and casts kept. Left recording for hours of play, the oldest go.
@@ -46,6 +49,12 @@ pub struct Recorder {
     built: u64,
     /// The avatars of the connections that have ended.
     past_avatars: Vec<AvatarFacts>,
+    /// Live avatar states of earlier connections kept across a recording.
+    past_live_avatars: HashMap<u64, LiveAvatar>,
+    /// Monster levels of earlier connections kept across a recording.
+    past_monster_levels: HashMap<u64, u32>,
+    /// Full player character + inventory snapshot synced from `PlayerData` (persists across `clear`).
+    player_builds: PlayerBuilds,
 }
 
 impl Recorder {
@@ -70,6 +79,9 @@ impl Recorder {
             session_start: 0,
             built: 0,
             past_avatars: Vec::new(),
+            past_live_avatars: HashMap::new(),
+            past_monster_levels: HashMap::new(),
+            player_builds: PlayerBuilds::default(),
         }
     }
 
@@ -115,12 +127,24 @@ impl Recorder {
         self.lost_packets = lost;
     }
 
+    /// Updates the player character & inventory snapshot used to embed party builds on export.
+    pub fn set_player_builds(&mut self, builds: PlayerBuilds) {
+        self.player_builds = builds;
+    }
+
+    /// Unpacks a `UnionCmdNotify` body into its inner `(cmd_id, body)` slices using the active profile.
+    pub fn unpack_union<'a>(&self, cmd_id: u16, body: &'a [u8]) -> Option<Vec<(u16, &'a [u8])>> {
+        self.tracker.unpack_union(cmd_id, body)
+    }
+
     /// Forgets the recorded hits and casts. What is known about the entities is kept.
     pub fn clear(&mut self) {
         self.events.clear();
         self.seen.clear();
         self.rows.clear();
         self.past_avatars.clear();
+        self.past_live_avatars.clear();
+        self.past_monster_levels.clear();
         self.telemetry.clear();
         self.initial = if self.recording {
             Some(self.tracker.snapshot())
@@ -134,6 +158,9 @@ impl Recorder {
     pub fn new_connection(&mut self) {
         self.refresh();
         self.past_avatars.extend(self.tracker.avatars());
+        self.past_live_avatars.extend(self.tracker.live_avatars());
+        self.past_monster_levels
+            .extend(self.tracker.monster_levels());
         self.session_start = self.events.len();
         if self.events.is_empty() {
             self.telemetry.clear();
@@ -153,11 +180,14 @@ impl Recorder {
         }
     }
 
-    /// A server to client command: learns avatar abilities synced directly by the server and
-    /// tracks active avatar switches.
+    /// A server to client command: learns avatar abilities synced directly by the server,
+    /// tracks active avatar switches, and applies live equipment swaps.
     pub fn on_server_command(&mut self, cmd_id: u16, body: &[u8], t: f64) {
         for ev in self.tracker.on_server_command(cmd_id, body) {
             self.keep_telemetry(t, ev);
+        }
+        for change in self.tracker.take_equip_changes() {
+            self.player_builds.apply_equip_change(&change);
         }
     }
 
@@ -377,6 +407,64 @@ impl Recorder {
             .filter(|facts| entities.contains(&facts.entity))
             .collect();
 
+        let facts_by_entity: HashMap<u64, &AvatarFacts> =
+            avatars.iter().map(|facts| (facts.entity, facts)).collect();
+        let mut recorded_order: Vec<u64> = Vec::new();
+        let mut seen_recorded: HashSet<u64> = HashSet::new();
+        let mut push_recorded = |entity: u64| {
+            if seen_recorded.insert(entity) {
+                recorded_order.push(entity);
+            }
+        };
+        for seen in &self.seen {
+            push_recorded(seen.who);
+            for &contributor in &seen.contributors {
+                push_recorded(contributor);
+            }
+        }
+        if let Some(active) = effective_initial.active {
+            push_recorded(active);
+        }
+        for facts in &avatars {
+            push_recorded(facts.entity);
+        }
+        let recorded_entities: Vec<(u64, Option<(u32, u32)>)> = recorded_order
+            .into_iter()
+            .map(|entity| {
+                let identified = facts_by_entity
+                    .get(&entity)
+                    .and_then(|facts| meter::identify(&self.table, facts));
+                (entity, identified)
+            })
+            .collect();
+
+        let mut live_avatars = self.past_live_avatars.clone();
+        live_avatars.extend(self.tracker.live_avatars());
+        let scene_team = self.tracker.scene_team();
+        let party = builds::resolve_party(
+            &recorded_entities,
+            &live_avatars,
+            &scene_team,
+            &self.player_builds,
+        );
+
+        let mut monster_levels = self.past_monster_levels.clone();
+        monster_levels.extend(self.tracker.monster_levels());
+        let mut level_counts: HashMap<u32, (usize, usize)> = HashMap::new();
+        for (idx, seen) in self.seen.iter().enumerate() {
+            if seen.target != 0
+                && let Some(&level) = monster_levels.get(&seen.target)
+                && level > 0
+            {
+                let entry = level_counts.entry(level).or_insert((0, idx));
+                entry.0 += 1;
+            }
+        }
+        let enemy = level_counts
+            .into_iter()
+            .max_by_key(|&(_, (count, first_idx))| (count, std::cmp::Reverse(first_idx)))
+            .map(|(level, _)| EnemyExport { level });
+
         let export = Export {
             format: "gi-rotation",
             version: 3,
@@ -391,6 +479,8 @@ impl Recorder {
             ),
             game: self.tracker.game_version(),
             avatars,
+            party,
+            enemy,
             initial,
             events,
         };
@@ -563,6 +653,12 @@ struct Export<'a> {
     game: &'a str,
     /// The avatar entities of the events, with what tells which characters they are.
     avatars: Vec<AvatarFacts>,
+    /// Party builds (characters, weapons, equipped artifacts) resolved at fight time.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    party: Vec<PartyMemberExport>,
+    /// Target enemy metadata observed during the fight (when available).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enemy: Option<EnemyExport>,
     /// Active avatar, modifiers, and GlobalValues already in effect when the recording begins.
     #[serde(skip_serializing_if = "Option::is_none")]
     initial: Option<Value>,
@@ -1355,5 +1451,157 @@ mod tests {
         assert_eq!(export["events"][4]["mod"], 15);
         assert_eq!(export["events"][5]["act"], "clr");
         assert!(export["events"][5].get("val").is_none());
+    }
+
+    #[test]
+    fn exports_party_builds_with_live_swaps_and_enemy_level_across_clear() {
+        use super::super::builds::{ExportArtifact, SkillSlot, StoredAvatar, WeaponBuild};
+        use super::super::wire::build::{bytes, varint, varint_bytes};
+        use crate::good::{Substat, TalentLevel};
+
+        let mut recorder = recorder();
+
+        // Populate PlayerBuilds as if PlayerStoreNotify + AvatarDataNotify arrived at login.
+        let mut builds = PlayerBuilds::default();
+        let make_art = |item_id: u32, set: &str| ExportArtifact {
+            set_key: set.to_string(),
+            slot_key: "flower".to_string(),
+            level: 20,
+            rarity: 5,
+            main_stat_key: "hp".to_string(),
+            lock: true,
+            substats: vec![Substat {
+                key: "critRate_".to_string(),
+                value: 10.5,
+                initial_value: 3.5,
+            }],
+            total_rolls: 9,
+            astral_mark: false,
+            elixir_crafted: false,
+            unactivated_substats: Vec::new(),
+            item_id,
+        };
+        builds
+            .artifacts_by_guid
+            .insert(9001, make_art(46543, "LoginFlower"));
+        builds
+            .artifacts_by_guid
+            .insert(9002, make_art(48543, "SwappedFlower"));
+        builds.weapons_by_guid.insert(
+            8001,
+            WeaponBuild {
+                id: 11501,
+                level: 90,
+                ascension: 6,
+                refinement: 1,
+            },
+        );
+        builds.skill_types.insert(11261, SkillSlot::Auto);
+        builds.skill_types.insert(11262, SkillSlot::Skill);
+        builds.skill_types.insert(11265, SkillSlot::Burst);
+        builds.avatars.insert(
+            ZIBAI,
+            StoredAvatar {
+                depot: 12601,
+                level: 90,
+                ascension: 6,
+                constellation: 2,
+                talent: TalentLevel {
+                    auto: 1,
+                    skill: 8,
+                    burst: 8,
+                },
+                equip_guids: vec![8001, 9001],
+                is_trial: false,
+            },
+        );
+        recorder.set_player_builds(builds);
+
+        // Build a SceneTeamUpdateNotify (1144) carrying SceneEntityInfo -> SceneAvatarInfo
+        // with a mid-session swapped artifact (9002) and R5 weapon (11511), plus talent lv 10.
+        let prop_4001 = |lv: u32| {
+            let prop_val = [varint(1, 4001), varint(2, lv.into()), varint(4, lv.into())].concat();
+            bytes(5, &[varint(1, 4001), bytes(2, &prop_val)].concat())
+        };
+        let weapon_msg = [
+            varint(3, 11511),
+            varint(4, 8002),
+            varint(5, 90),
+            varint(6, 6),
+            bytes(8, &[varint(1, 111511), varint(2, 4)].concat()),
+        ]
+        .concat();
+        let reliquary_msg = [varint(1, 48543), varint(2, 9002), varint(3, 21)].concat();
+        let talents_packed: Vec<u8> = [1261u64, 1262, 1263, 1264, 1265, 1266]
+            .into_iter()
+            .flat_map(varint_bytes)
+            .collect();
+        let scene_avatar = [
+            varint(1, 759325459),
+            varint(2, ZIBAI.into()),
+            varint(6, 12601),
+            bytes(7, &talents_packed),
+            bytes(8, &weapon_msg),
+            bytes(9, &reliquary_msg),
+            bytes(13, &[varint(1, 11262), varint(2, 10)].concat()),
+        ]
+        .concat();
+        let entity_info = [
+            varint(1, 1),
+            varint(2, ZIBAI_ENTITY.into()),
+            prop_4001(95),
+            bytes(10, &scene_avatar),
+        ]
+        .concat();
+        let team_avatar = [
+            varint(9, ZIBAI_ENTITY.into()),
+            bytes(12, &entity_info),
+            varint(15, 1),
+        ]
+        .concat();
+        recorder.on_server_command(1144, &bytes(5, &team_avatar), 0.1);
+
+        // Monster appears via 4469 with level 103.
+        let monster_info = [
+            varint(1, 2),
+            varint(2, MONSTER.into()),
+            prop_4001(103),
+        ]
+        .concat();
+        recorder.on_server_command(4469, &bytes(2, &monster_info), 0.2);
+
+        // Reset tracker (simulating recording a second fight in the same session).
+        recorder.clear();
+
+        feed(&mut recorder, 1.0, cast(ZIBAI_ENTITY, 11262));
+        feed(
+            &mut recorder,
+            1.5,
+            hit(HitSpec {
+                damage: 50000.0,
+                crit: true,
+                element: 8,
+                anim_event: Some("ATK01"),
+                ..HitSpec::by(ZIBAI_ENTITY)
+            }),
+        );
+
+        let export: Value = serde_json::from_str(&recorder.export()).unwrap();
+        assert_eq!(export["enemy"], json!({"level": 103}));
+        assert_eq!(export["party"].as_array().unwrap().len(), 1);
+        let member = &export["party"][0];
+        assert_eq!(member["avatar"], ZIBAI);
+        assert_eq!(member["depot"], 12601);
+        assert_eq!(member["level"], 95);
+        assert_eq!(member["ascension"], 6);
+        assert_eq!(member["constellation"], 6);
+        assert_eq!(member["talent"], json!({"auto": 1, "skill": 10, "burst": 8}));
+        assert_eq!(
+            member["weapon"],
+            json!({"id": 11511, "level": 90, "ascension": 6, "refinement": 5})
+        );
+        assert_eq!(member["artifacts"].as_array().unwrap().len(), 1);
+        assert_eq!(member["artifacts"][0]["setKey"], "SwappedFlower");
+        assert_eq!(member["artifacts"][0]["itemId"], 48543);
     }
 }

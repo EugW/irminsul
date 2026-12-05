@@ -137,6 +137,38 @@ impl<'a> Message<'a> {
         }
         values
     }
+
+    /// A repeated integer field, accepting both packed and unpacked encodings.
+    pub fn repeated_varints(&self, number: u32) -> Vec<u64> {
+        let mut values = Vec::new();
+        for &(field, value) in &self.fields {
+            if field != number {
+                continue;
+            }
+            match value {
+                Value::Varint(v) => values.push(v),
+                Value::Bytes(bytes) => {
+                    let mut pos = 0;
+                    let mut packed = Vec::new();
+                    let mut ok = true;
+                    while pos < bytes.len() {
+                        match read_varint(bytes, &mut pos) {
+                            Some(v) => packed.push(v),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        values.extend(packed);
+                    }
+                }
+                _ => {}
+            }
+        }
+        values
+    }
 }
 
 /// Writing messages, for tests that need hand-made commands.

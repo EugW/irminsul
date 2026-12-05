@@ -139,6 +139,8 @@ pub struct ServerAbilities {
     pub team_entity: u32,
     #[serde(default)]
     pub team_on_scene: u32,
+    #[serde(default)]
+    pub team_entity_info: u32,
     pub control_block: u32,
     pub embryo: u32,
     pub embryo_id: u32,
@@ -151,11 +153,25 @@ pub struct ServerAbilities {
     pub vision_replace: u64,
     pub appear_entity_list: u32,
     pub appear_entity_id: u32,
+    #[serde(default)]
+    pub entity_props: u32,
+    #[serde(default)]
+    pub entity_avatar: u32,
     pub appear_ability_wrapper: u32,
     pub appear_sync_state: u32,
     pub applied_ability: u32,
     pub applied_name: u32,
     pub applied_instance: u32,
+    #[serde(default)]
+    pub equip_change_cmd: u16,
+    #[serde(default)]
+    pub equip_avatar_guid: u32,
+    #[serde(default)]
+    pub equip_item_guid: u32,
+    #[serde(default)]
+    pub equip_type: u32,
+    #[serde(default)]
+    pub equip_weapon: u32,
 }
 
 #[derive(Clone, Debug, Deserialize)]

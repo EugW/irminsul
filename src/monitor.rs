@@ -188,34 +188,55 @@ impl Monitor {
 
             // Hits are decided by the client, while the server can sync already-initialized avatar
             // abilities (e.g. on a warm relog) without the client announcing them again.
+            let mut union_commands: Vec<GameCommand> = Vec::new();
             if let Some(body) = command.proto_data.get(usize::from(command.header_len)..)
                 && let Some(recorder) = rotation::recorder().as_mut()
             {
                 let t = self.started.elapsed().as_secs_f64();
                 match direction {
                     Direction::Sent => recorder.on_command(command.command_id, body, t),
-                    Direction::Received => recorder.on_server_command(command.command_id, body, t),
+                    Direction::Received => {
+                        recorder.on_server_command(command.command_id, body, t);
+                        if let Some(entries) = recorder.unpack_union(command.command_id, body) {
+                            union_commands.extend(entries.into_iter().map(|(cmd_id, inner)| {
+                                GameCommand {
+                                    command_id: cmd_id,
+                                    header_len: 0,
+                                    data_len: inner.len() as u32,
+                                    proto_data: inner.to_vec(),
+                                }
+                            }));
+                        }
+                    }
                 }
             }
 
-            if let Some(items) = matches_item_packet(&command) {
-                tracing::info!("Found item packet with {} items", items.len());
-                self.player_data.process_items(&items);
-                updated.items_updated = Some(Instant::now());
-                has_new_data = true;
-            } else if let Some(avatars) = matches_avatar_packet(&command) {
-                tracing::info!("Found avatar packet with {} avatars", avatars.len());
-                self.player_data.process_characters(&avatars);
-                updated.characters_updated = Some(Instant::now());
-                has_new_data = true;
-            } else if let Some(achievements) = matches_achievement_packet(&command) {
-                tracing::info!(
-                    "Found achievement packet with {} achievements",
-                    achievements.len()
-                );
-                self.player_data.process_achievements(&achievements);
-                updated.achievements_updated = Some(Instant::now());
-                has_new_data = true;
+            let mut builds_updated = false;
+            for candidate in std::iter::once(&command).chain(union_commands.iter()) {
+                if let Some(items) = matches_item_packet(candidate) {
+                    tracing::info!("Found item packet with {} items", items.len());
+                    self.player_data.process_items(&items);
+                    updated.items_updated = Some(Instant::now());
+                    has_new_data = true;
+                    builds_updated = true;
+                } else if let Some(avatars) = matches_avatar_packet(candidate) {
+                    tracing::info!("Found avatar packet with {} avatars", avatars.len());
+                    self.player_data.process_characters(&avatars);
+                    updated.characters_updated = Some(Instant::now());
+                    has_new_data = true;
+                    builds_updated = true;
+                } else if let Some(achievements) = matches_achievement_packet(candidate) {
+                    tracing::info!(
+                        "Found achievement packet with {} achievements",
+                        achievements.len()
+                    );
+                    self.player_data.process_achievements(&achievements);
+                    updated.achievements_updated = Some(Instant::now());
+                    has_new_data = true;
+                }
+            }
+            if builds_updated && let Some(recorder) = rotation::recorder().as_mut() {
+                recorder.set_player_builds(self.player_data.build_snapshot());
             }
         }
 

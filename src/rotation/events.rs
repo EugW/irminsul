@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::Serialize;
 
+use super::builds::{EquipChange, LiveAvatar, WeaponBuild};
 use super::profile::Profile;
 use super::wire::Message;
 
@@ -151,6 +152,7 @@ enum Source {
 #[derive(Clone, Debug)]
 pub struct Hit {
     attacker: u32,
+    target: u32,
     pub damage: f32,
     pub crit: bool,
     /// The game's element id; see `ELEMENTS`.
@@ -291,6 +293,8 @@ pub struct Seen {
     /// Who cast or hit: for a hit, the entity at the end of the chain of whatever created the
     /// attacker, normally a character.
     pub who: u64,
+    /// The target entity for a hit (normally a monster); 0 for casts.
+    pub target: u64,
     pub origin: Option<Origin>,
     /// For damage a team deals together: the entities it is computed from.
     pub contributors: Vec<u64>,
@@ -327,6 +331,14 @@ pub struct Tracker {
     active_mods: HashMap<(u32, u32), ActiveMod>,
     /// (owner entity, ability hash, key hash) -> last GlobalFloatValue seen, to skip repeats.
     gfv_state: HashMap<(u32, u32, u32), f32>,
+    /// Live avatar state from `SceneTeamUpdateNotify` (`1144`) and `SceneEntityAppearNotify` (`4469`).
+    live_avatars: HashMap<u32, LiveAvatar>,
+    /// Party avatar entity ids in the order reported by the latest `SceneTeamUpdateNotify`.
+    scene_team: Vec<u32>,
+    /// Monster entity id -> level (prop 4001) reported by `SceneEntityAppearNotify`.
+    monster_levels: HashMap<u32, u32>,
+    /// Live equipment swaps observed in `AvatarEquipChangeNotify` (`5724`), drained by `Recorder`.
+    pending_equip_changes: Vec<EquipChange>,
     /// Grows whenever something is learned that changes what earlier events come to.
     revision: u64,
 }
@@ -343,6 +355,10 @@ impl Tracker {
             active_avatar: None,
             active_mods: HashMap::new(),
             gfv_state: HashMap::new(),
+            live_avatars: HashMap::new(),
+            scene_team: Vec::new(),
+            monster_levels: HashMap::new(),
+            pending_equip_changes: Vec::new(),
             revision: 0,
         }
     }
@@ -373,7 +389,62 @@ impl Tracker {
         self.active_avatar = None;
         self.active_mods.clear();
         self.gfv_state.clear();
+        self.live_avatars.clear();
+        self.scene_team.clear();
+        self.monster_levels.clear();
         self.revision += 1;
+    }
+
+    /// Unpacks a `UnionCmdNotify` body into its inner `(cmd_id, body)` slices.
+    pub fn unpack_union<'a>(&self, cmd_id: u16, body: &'a [u8]) -> Option<Vec<(u16, &'a [u8])>> {
+        if cmd_id != self.profile.union.cmd {
+            return None;
+        }
+        let message = Message::parse(body)?;
+        let union = &self.profile.union;
+        let mut out = Vec::new();
+        for entry in message.messages(union.entry) {
+            let Some(inner_cmd) = entry
+                .varint(union.cmd_id)
+                .and_then(|id| u16::try_from(id).ok())
+            else {
+                continue;
+            };
+            let inner_body = entry.bytes(union.body).unwrap_or(&[]);
+            out.push((inner_cmd, inner_body));
+        }
+        Some(out)
+    }
+
+    /// Live avatar states seen in the current connection, keyed by session-unique entity id.
+    pub fn live_avatars(&self) -> HashMap<u64, LiveAvatar> {
+        self.live_avatars
+            .iter()
+            .map(|(&entity, live)| {
+                let unique = self.unique(entity);
+                let mut cloned = live.clone();
+                cloned.entity = unique;
+                (unique, cloned)
+            })
+            .collect()
+    }
+
+    /// Current connection's party entity ids in `SceneTeamUpdateNotify` slot order.
+    pub fn scene_team(&self) -> Vec<u64> {
+        self.scene_team.iter().map(|&e| self.unique(e)).collect()
+    }
+
+    /// Monster levels seen in the current connection, keyed by session-unique entity id.
+    pub fn monster_levels(&self) -> HashMap<u64, u32> {
+        self.monster_levels
+            .iter()
+            .map(|(&entity, &level)| (self.unique(entity), level))
+            .collect()
+    }
+
+    /// Drains live equipment changes parsed from `AvatarEquipChangeNotify`.
+    pub fn take_equip_changes(&mut self) -> Vec<EquipChange> {
+        std::mem::take(&mut self.pending_equip_changes)
     }
 
     /// Snapshot of currently active avatar, modifiers, and GlobalFloatValues in this connection.
@@ -493,15 +564,21 @@ impl Tracker {
         let name_hash = self.profile.ability_invoke.name_hash;
 
         if cmd_id == server.team_cmd {
+            self.scene_team.clear();
             for avatar in message.messages(server.team_avatar) {
                 let Some(entity) = avatar.uint32(server.team_entity) else {
                     continue;
                 };
-                if server.team_on_scene != 0
-                    && entity_type(entity) == ENTITY_AVATAR
-                    && avatar.varint(server.team_on_scene) == Some(1)
-                {
-                    self.record_active_avatar(entity, telemetry);
+                if entity_type(entity) == ENTITY_AVATAR {
+                    self.scene_team.push(entity);
+                    if server.team_on_scene != 0 && avatar.varint(server.team_on_scene) == Some(1) {
+                        self.record_active_avatar(entity, telemetry);
+                    }
+                    if server.team_entity_info != 0
+                        && let Some(info) = avatar.message(server.team_entity_info)
+                    {
+                        self.read_scene_avatar_info(entity, &info, &server);
+                    }
                 }
                 if let Some(block) = avatar.message(server.control_block) {
                     for embryo in block.messages(server.embryo) {
@@ -525,20 +602,99 @@ impl Tracker {
                 let Some(entity) = info.uint32(server.appear_entity_id) else {
                     continue;
                 };
-                if entity_type(entity) != ENTITY_AVATAR {
-                    continue;
-                }
-                if vision == Some(server.vision_replace) {
-                    self.record_active_avatar(entity, telemetry);
-                }
-                if let Some(sync) = info
-                    .message(server.appear_ability_wrapper)
-                    .and_then(|wrapper| wrapper.message(server.appear_sync_state))
-                {
-                    self.read_applied_abilities(entity, &sync, &server, name_hash);
+                match entity_type(entity) {
+                    ENTITY_AVATAR => {
+                        if vision == Some(server.vision_replace) {
+                            self.record_active_avatar(entity, telemetry);
+                        }
+                        self.read_scene_avatar_info(entity, &info, &server);
+                        if let Some(sync) = info
+                            .message(server.appear_ability_wrapper)
+                            .and_then(|wrapper| wrapper.message(server.appear_sync_state))
+                        {
+                            self.read_applied_abilities(entity, &sync, &server, name_hash);
+                        }
+                    }
+                    ENTITY_MONSTER => {
+                        if let Some(level) = read_entity_level(&info, server.entity_props) {
+                            self.monster_levels.insert(entity, level);
+                        }
+                    }
+                    _ => {}
                 }
             }
+        } else if server.equip_change_cmd != 0 && cmd_id == server.equip_change_cmd {
+            let Some(avatar_guid) = message.varint(server.equip_avatar_guid) else {
+                return;
+            };
+            let Some(equip_type) = message.uint32(server.equip_type) else {
+                return;
+            };
+            let equip_guid = message.varint(server.equip_item_guid).unwrap_or(0);
+            let weapon = if server.equip_weapon != 0 {
+                message
+                    .message(server.equip_weapon)
+                    .and_then(|w| parse_scene_weapon(&w))
+            } else {
+                None
+            };
+            self.pending_equip_changes.push(EquipChange {
+                avatar_guid,
+                equip_guid,
+                equip_type,
+                weapon,
+            });
         }
+    }
+
+    fn read_scene_avatar_info(
+        &mut self,
+        entity: u32,
+        info: &Message,
+        server: &super::profile::ServerAbilities,
+    ) {
+        if server.entity_avatar == 0 {
+            return;
+        }
+        let Some(avatar_msg) = info.message(server.entity_avatar) else {
+            return;
+        };
+        let avatar_id = avatar_msg.uint32(2).unwrap_or(0);
+        if avatar_id == 0 {
+            return;
+        }
+        let uid = avatar_msg.uint32(1).unwrap_or(0);
+        let depot = avatar_msg.uint32(6).unwrap_or(0);
+        let constellation = avatar_msg.repeated_varints(7).len() as u32;
+        let level = read_entity_level(info, server.entity_props).or_else(|| {
+            self.live_avatars
+                .get(&entity)
+                .and_then(|prev| prev.level)
+        });
+        let weapon = avatar_msg.message(8).and_then(|w| parse_scene_weapon(&w));
+        let reliquary_guids = avatar_msg
+            .messages(9)
+            .filter_map(|rel| rel.varint(2).filter(|&g| g != 0))
+            .collect();
+        let skill_levels = avatar_msg
+            .messages(13)
+            .filter_map(|entry| Some((entry.uint32(1)?, entry.uint32(2)?)))
+            .collect();
+
+        self.live_avatars.insert(
+            entity,
+            LiveAvatar {
+                entity: self.unique(entity),
+                uid,
+                avatar: avatar_id,
+                depot,
+                level,
+                constellation,
+                weapon,
+                reliquary_guids,
+                skill_levels,
+            },
+        );
     }
 
     fn read_applied_abilities(
@@ -671,6 +827,7 @@ impl Tracker {
 
         Some(Hit {
             attacker,
+            target,
             damage,
             crit: attack.varint(result.crit).unwrap_or(0) != 0,
             element: attack.uint32(result.element).unwrap_or(0),
@@ -964,11 +1121,13 @@ impl Tracker {
         match event {
             Event::Cast { entity, .. } => Seen {
                 who: self.unique(*entity),
+                target: 0,
                 origin: None,
                 contributors: Vec::new(),
             },
             Event::Hit(hit) => Seen {
                 who: self.unique(self.owner(hit.attacker)),
+                target: self.unique(hit.target),
                 origin: self.origin(&hit.source),
                 contributors: hit
                     .contributors
@@ -1053,6 +1212,43 @@ impl Tracker {
             })
             .collect()
     }
+}
+
+const PROP_LEVEL: u32 = 4001;
+
+fn parse_scene_weapon(w: &Message) -> Option<WeaponBuild> {
+    let id = w.uint32(3)?;
+    if id == 0 {
+        return None;
+    }
+    let level = w.uint32(5).unwrap_or(1);
+    let ascension = w.uint32(6).unwrap_or(0);
+    let refinement = w
+        .messages(8)
+        .find_map(|entry| entry.uint32(2).map(|v| v + 1))
+        .unwrap_or(1);
+    Some(WeaponBuild {
+        id,
+        level,
+        ascension,
+        refinement,
+    })
+}
+
+fn read_entity_level(info: &Message, props_field: u32) -> Option<u32> {
+    if props_field == 0 {
+        return None;
+    }
+    for entry in info.messages(props_field) {
+        if entry.uint32(1) == Some(PROP_LEVEL)
+            && let Some(prop) = entry.message(2)
+            && let Some(level) = prop.uint32(4).or_else(|| prop.uint32(2))
+            && level > 0
+        {
+            return Some(level);
+        }
+    }
+    None
 }
 
 /// Commands as the 7.2 client sends them (data/rotation_profile.json), for tests.

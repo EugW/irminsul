@@ -49,6 +49,7 @@
     "team_avatar": 5,
     "team_entity": 9,
     "team_on_scene": 15,
+    "team_entity_info": 12,
     "control_block": 4,
     "embryo": 1,
     "embryo_id": 1,
@@ -59,10 +60,17 @@
     "vision_replace": 3,
     "appear_entity_list": 2,
     "appear_entity_id": 2,
+    "entity_props": 5,
+    "entity_avatar": 10,
     "appear_ability_wrapper": 21,
     "appear_sync_state": 1,
     "applied_ability": 3,
     "applied_name": 1,
-    "applied_instance": 4
+    "applied_instance": 4,
+    "equip_change_cmd": 5724,
+    "equip_avatar_guid": 10,
+    "equip_item_guid": 11,
+    "equip_type": 12,
+    "equip_weapon": 15
   }
 }

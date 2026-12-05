@@ -293,11 +293,17 @@ fn a_recorded_fight_replays_into_the_hits_known_for_it() {
 #[test]
 #[ignore = "needs a packet_log directory: set IRMINSUL_REPLAY_PACKET_LOG"]
 fn a_packet_log_replays_into_a_v3_recording() {
+    use auto_artifactarium::GameCommand;
+    use flate2::read::GzDecoder;
+
     use super::wire::Message;
+    use crate::player_data::PlayerData;
 
     let dir = std::env::var("IRMINSUL_REPLAY_PACKET_LOG")
         .expect("IRMINSUL_REPLAY_PACKET_LOG: directory of logged command .bin files");
     let prefix = std::env::var("IRMINSUL_REPLAY_PREFIX").unwrap_or_default();
+    let record_from = std::env::var("IRMINSUL_REPLAY_RECORD_FROM").unwrap_or_default();
+    let record_to = std::env::var("IRMINSUL_REPLAY_RECORD_TO").unwrap_or_default();
 
     let mut entries: Vec<_> = fs::read_dir(&dir)
         .unwrap()
@@ -310,7 +316,14 @@ fn a_packet_log_replays_into_a_v3_recording() {
         .collect();
     entries.sort_by_key(|entry| entry.file_name());
 
+    static DATABASE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/game_data.gz"));
+    let db = anime_game_data::AnimeGameData::new_from_reader(GzDecoder::new(DATABASE)).unwrap();
+    let mut player_data = PlayerData::new(db);
     let mut recorder = Recorder::new().unwrap();
+    if !record_from.is_empty() {
+        recorder.set_recording(false);
+    }
+
     for entry in entries {
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -324,12 +337,43 @@ fn a_packet_log_replays_into_a_v3_recording() {
         if ts_part.len() < 19 {
             continue;
         }
+        if !record_from.is_empty()
+            && ts_part >= record_from.as_str()
+            && !recorder.is_recording()
+            && (record_to.is_empty() || ts_part <= record_to.as_str())
+        {
+            recorder.set_recording(true);
+        }
+        if !record_to.is_empty() && ts_part > record_to.as_str() {
+            break;
+        }
+
         let hh: f64 = ts_part[11..13].parse().unwrap_or(0.0);
         let mm: f64 = ts_part[14..16].parse().unwrap_or(0.0);
         let ss: f64 = ts_part[17..].parse().unwrap_or(0.0);
         let t = hh * 3600.0 + mm * 60.0 + ss;
 
         let raw = fs::read(entry.path()).unwrap();
+        let make_cmd = |id: u16, data: Vec<u8>| GameCommand {
+            command_id: id,
+            header_len: 0,
+            data_len: data.len() as u32,
+            proto_data: data,
+        };
+        let top_cmd = make_cmd(cmd_id, raw.clone());
+        let mut builds_updated = false;
+        if let Some(items) = matches_item_packet(&top_cmd) {
+            // Re-receiving PlayerStoreNotify indicates a new game-server connection.
+            if !recorder.is_recording() {
+                recorder.new_connection();
+            }
+            player_data.process_items(&items);
+            builds_updated = true;
+        } else if let Some(avatars) = matches_avatar_packet(&top_cmd) {
+            player_data.process_characters(&avatars);
+            builds_updated = true;
+        }
+
         // `log_command` writes PacketHead + body concatenated; both directions share the
         // PacketHead layout (varint field 3 + ms timestamp field 6), so strip it first.
         let body = if raw.first() == Some(&0x18) {
@@ -356,11 +400,34 @@ fn a_packet_log_replays_into_a_v3_recording() {
                 .map(|h| &raw[h..])
         });
         let Some(body) = body else {
+            if builds_updated {
+                recorder.set_player_builds(player_data.build_snapshot());
+            }
             continue;
         };
-        if matches!(cmd_id, 1144 | 4469) {
+        let mut has_server_inner = false;
+        if let Some(inner_list) = recorder.unpack_union(cmd_id, body) {
+            for (inner_id, inner_body) in inner_list {
+                if matches!(inner_id, 1144 | 4469 | 5724) {
+                    has_server_inner = true;
+                }
+                let inner_cmd = make_cmd(inner_id, inner_body.to_vec());
+                if let Some(items) = matches_item_packet(&inner_cmd) {
+                    player_data.process_items(&items);
+                    builds_updated = true;
+                } else if let Some(avatars) = matches_avatar_packet(&inner_cmd) {
+                    player_data.process_characters(&avatars);
+                    builds_updated = true;
+                }
+            }
+        }
+        if builds_updated {
+            recorder.set_player_builds(player_data.build_snapshot());
+        }
+        if matches!(cmd_id, 1144 | 4469 | 5724) || has_server_inner {
             recorder.on_server_command(cmd_id, body, t);
-        } else {
+        }
+        if !matches!(cmd_id, 1144 | 4469 | 5724) {
             recorder.on_command(cmd_id, body, t);
         }
     }
@@ -369,8 +436,10 @@ fn a_packet_log_replays_into_a_v3_recording() {
     let export: Value = serde_json::from_str(&exported).unwrap();
     assert_eq!(export["version"], 3);
     println!(
-        "exported v3: {} avatars, {} hits, {} casts, {} switches, {} mods, {} gfvs, initial={}",
+        "exported v3: {} avatars, {} party, enemy={:?}, {} hits, {} casts, {} switches, {} mods, {} gfvs, initial={}",
         export["avatars"].as_array().map_or(0, Vec::len),
+        export["party"].as_array().map_or(0, Vec::len),
+        export.get("enemy"),
         events(&export, "hit").len(),
         events(&export, "cast").len(),
         events(&export, "switch").len(),

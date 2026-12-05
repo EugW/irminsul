@@ -8,6 +8,9 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::good::{self, fake_uninitialized_4th_line};
+use crate::rotation::builds::{
+    ExportArtifact, PlayerBuilds, SkillSlot, StoredAvatar, WeaponBuild,
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ExportSettings {
@@ -106,6 +109,182 @@ impl PlayerData {
         let json = serde_json::to_string(&good)?;
         tracing::trace!("{json}");
         Ok(json)
+    }
+
+    /// Snapshot of owned characters and equipped/unequipped gear indexed by permanent item `guid`,
+    /// for embedding live party builds in `gi-rotation` exports.
+    pub fn build_snapshot(&self) -> PlayerBuilds {
+        let mut snapshot = PlayerBuilds::default();
+
+        let tps_avatar_ids: Vec<u32> = [
+            self.game_data.get_tps_avatar_id_female(),
+            self.game_data.get_tps_avatar_id_male(),
+        ]
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect();
+
+        for character in &self.characters {
+            if (character.avatar_type != 1 && character.avatar_type != 2)
+                || tps_avatar_ids.contains(&character.avatar_id)
+            {
+                continue;
+            }
+            let is_trial = character.avatar_type != 1;
+            if is_trial
+                && snapshot
+                    .avatars
+                    .get(&character.avatar_id)
+                    .is_some_and(|existing| !existing.is_trial)
+            {
+                continue;
+            }
+            let Some(level) = character.prop_map.get(&4001).map(|prop| prop.val as u32) else {
+                continue;
+            };
+            let ascension = character
+                .prop_map
+                .get(&1002)
+                .map(|prop| prop.val as u32)
+                .unwrap_or(0);
+            let constellation = character.talent_id_list.len() as u32;
+
+            let mut auto = 1;
+            let mut skill = 1;
+            let mut burst = 1;
+            for (id, skill_level) in &character.skill_level_map {
+                let Ok(ty) = self.game_data.get_skill_type(*id) else {
+                    continue;
+                };
+                match ty {
+                    SkillType::Auto => {
+                        auto = *skill_level;
+                        snapshot.skill_types.insert(*id, SkillSlot::Auto);
+                    }
+                    SkillType::Skill => {
+                        skill = *skill_level;
+                        snapshot.skill_types.insert(*id, SkillSlot::Skill);
+                    }
+                    SkillType::Burst => {
+                        burst = *skill_level;
+                        snapshot.skill_types.insert(*id, SkillSlot::Burst);
+                    }
+                }
+            }
+
+            snapshot
+                .avatar_by_guid
+                .insert(character.guid, character.avatar_id);
+            snapshot.avatars.insert(
+                character.avatar_id,
+                StoredAvatar {
+                    depot: character.skill_depot_id,
+                    level,
+                    ascension,
+                    constellation,
+                    talent: good::TalentLevel { auto, skill, burst },
+                    equip_guids: character.equip_guid_list.clone(),
+                    is_trial,
+                },
+            );
+        }
+
+        for item in &self.items {
+            if !item.has_equip() {
+                continue;
+            }
+            let equip = item.equip();
+            if equip.has_weapon() {
+                let weapon = equip.weapon();
+                let refinement = weapon
+                    .affix_map
+                    .values()
+                    .copied()
+                    .next()
+                    .unwrap_or_default()
+                    + 1;
+                snapshot.weapons_by_guid.insert(
+                    item.guid,
+                    WeaponBuild {
+                        id: item.item_id,
+                        level: weapon.level,
+                        ascension: weapon.promote_level,
+                        refinement,
+                    },
+                );
+            } else if equip.has_reliquary()
+                && let Some(art) = self.build_export_artifact(item)
+            {
+                snapshot.artifacts_by_guid.insert(item.guid, art);
+            }
+        }
+
+        snapshot
+    }
+
+    fn build_export_artifact(&self, item: &Item) -> Option<ExportArtifact> {
+        let equip = item.equip();
+        if !equip.has_reliquary() {
+            return None;
+        }
+        let artifact_data = self.game_data.get_artifact(item.item_id).ok()?;
+        let artifact = equip.reliquary();
+        let mut substats: IndexMap<Property, (f32, f32)> = IndexMap::new();
+        for substat_id in artifact.append_prop_id_list.iter() {
+            let Some(substat) = self.game_data.get_affix(*substat_id).ok() else {
+                continue;
+            };
+            let entry = substats
+                .entry(substat.property)
+                .or_insert((0., substat.value as f32));
+            entry.0 += substat.value as f32;
+        }
+        let substats = substats
+            .into_iter()
+            .map(|(property, (value, initial_value))| good::Substat {
+                key: property.good_name().to_string(),
+                value: Self::round(property, value),
+                initial_value: Self::round(property, initial_value),
+            })
+            .collect();
+        let unactivated_substats = artifact
+            .unactivated_prop_id_list
+            .iter()
+            .filter_map(|substat_id| {
+                let substat = self.game_data.get_affix(*substat_id).ok()?;
+                Some(good::Substat {
+                    key: substat.property.good_name().to_string(),
+                    value: Self::round(substat.property, substat.value as f32),
+                    initial_value: Self::round(substat.property, substat.value as f32),
+                })
+            })
+            .collect();
+        let total_rolls = artifact.append_prop_id_list.len() as u32;
+        let level = artifact.level.saturating_sub(1);
+        let rarity = artifact_data.rarity;
+        let astral_mark = artifact.starred;
+        let elixir_crafted = !artifact.elixer_choices.is_empty();
+        let main_stat_key = self
+            .game_data
+            .get_property(artifact.main_prop_id)
+            .ok()?
+            .good_name()
+            .to_string();
+
+        Some(ExportArtifact {
+            set_key: good::to_good_key(&artifact_data.set),
+            slot_key: artifact_data.slot.good_name().to_string(),
+            level,
+            rarity,
+            main_stat_key,
+            lock: equip.is_locked,
+            substats,
+            total_rolls,
+            astral_mark,
+            elixir_crafted,
+            unactivated_substats,
+            item_id: item.item_id,
+        })
     }
 
     pub fn export_genshin_optimizer_characters(
