@@ -191,13 +191,10 @@ impl Monitor {
             if let Some(body) = command.proto_data.get(usize::from(command.header_len)..)
                 && let Some(recorder) = rotation::recorder().as_mut()
             {
+                let t = self.started.elapsed().as_secs_f64();
                 match direction {
-                    Direction::Sent => recorder.on_command(
-                        command.command_id,
-                        body,
-                        self.started.elapsed().as_secs_f64(),
-                    ),
-                    Direction::Received => recorder.on_server_command(command.command_id, body),
+                    Direction::Sent => recorder.on_command(command.command_id, body, t),
+                    Direction::Received => recorder.on_server_command(command.command_id, body, t),
                 }
             }
 

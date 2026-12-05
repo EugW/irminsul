@@ -24,6 +24,8 @@ pub const ENTITY_AVATAR: u32 = 1;
 const ENTITY_MONSTER: u32 = 2;
 /// The entity the client keeps the reactions of elements on (0x98100001 in 7.2).
 const ENTITY_ELEMENTS: u32 = 3;
+/// The party-wide team entity (0x48... in 7.2) that hosts team buffs and resonance modifiers.
+const ENTITY_TEAM: u32 = 9;
 const ENTITY_LEVEL: u32 = 11;
 
 /// An entity id carries its type in bits 27 to 30; bit 31 marks entities the client created.
@@ -175,6 +177,113 @@ pub enum Event {
     Hit(Hit),
 }
 
+/// Who a modifier or GlobalFloatValue belongs to in a v3 recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Target {
+    Entity(u64),
+    Team,
+    Monster,
+}
+
+impl Target {
+    pub fn entity(self) -> Option<u64> {
+        match self {
+            Self::Entity(id) => Some(id),
+            Self::Team | Self::Monster => None,
+        }
+    }
+}
+
+impl Serialize for Target {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Entity(id) => serializer.serialize_u64(id),
+            Self::Team => serializer.serialize_str("team"),
+            Self::Monster => serializer.serialize_str("monster"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModAction {
+    Add,
+    Del,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GfvAction {
+    Set,
+    Clr,
+}
+
+/// State-change telemetry emitted alongside casts and hits for v3 recordings.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TelemetryEvent {
+    Switch {
+        entity: u64,
+    },
+    Mod {
+        act: ModAction,
+        /// Session-unique raw entity id, used internally to pair add/del when folding pre-fight state.
+        entity_key: u64,
+        inst_mod: u32,
+        target: Target,
+        ability: u32,
+        mod_local: u32,
+        caster: Option<Target>,
+    },
+    Gfv {
+        act: GfvAction,
+        target: Target,
+        ability: u32,
+        key: u32,
+        val: Option<f32>,
+    },
+}
+
+/// One item read from a client command, preserving wire order across hits, casts, and telemetry.
+#[derive(Clone, Debug)]
+pub enum Tracked {
+    Event(Event),
+    Telemetry(TelemetryEvent),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveModSnapshot {
+    pub entity_key: u64,
+    pub inst_mod: u32,
+    pub target: Target,
+    pub ability: u32,
+    pub mod_local: u32,
+    pub caster: Option<Target>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GfvSnapshot {
+    pub target: Target,
+    pub ability: u32,
+    pub key: u32,
+    pub val: f32,
+}
+
+/// Pre-recording state of the current connection: active avatar, active modifiers, and GlobalValues.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InitialSnapshot {
+    pub active: Option<u64>,
+    pub mods: Vec<ActiveModSnapshot>,
+    pub gfvs: Vec<GfvSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveMod {
+    target: Target,
+    ability: u32,
+    mod_local: u32,
+    caster: Option<Target>,
+}
+
 /// An event's entities and origin, worked out with what its connection has said so far.
 /// Entity ids here are unique in the recording: a connection's ids start over with the next.
 #[derive(Clone, Debug, PartialEq)]
@@ -211,6 +320,13 @@ pub struct Tracker {
     /// Gadget id -> the (ability number, position) pairs its hits named. Not every gadget
     /// numbers its abilities from 1, and nothing but its hits says from what.
     gadget_hits: HashMap<u32, HashSet<(u32, u32)>>,
+    /// Current on-field avatar entity id in this connection.
+    active_avatar: Option<u32>,
+    /// (target entity, instanced modifier id) -> active modifier facts, so a remove invoke
+    /// knows which ability and local index ended.
+    active_mods: HashMap<(u32, u32), ActiveMod>,
+    /// (owner entity, ability hash, key hash) -> last GlobalFloatValue seen, to skip repeats.
+    gfv_state: HashMap<(u32, u32, u32), f32>,
     /// Grows whenever something is learned that changes what earlier events come to.
     revision: u64,
 }
@@ -224,6 +340,9 @@ impl Tracker {
             abilities: HashMap::new(),
             skills: HashMap::new(),
             gadget_hits: HashMap::new(),
+            active_avatar: None,
+            active_mods: HashMap::new(),
+            gfv_state: HashMap::new(),
             revision: 0,
         }
     }
@@ -251,18 +370,63 @@ impl Tracker {
         self.gadgets.clear();
         self.abilities.clear();
         self.skills.clear();
+        self.active_avatar = None;
+        self.active_mods.clear();
+        self.gfv_state.clear();
         self.revision += 1;
     }
 
-    /// A client to server command. Returns the casts and hits in it.
-    pub fn on_command(&mut self, cmd_id: u16, body: &[u8]) -> Vec<Event> {
-        let mut events = Vec::new();
+    /// Snapshot of currently active avatar, modifiers, and GlobalFloatValues in this connection.
+    pub fn snapshot(&self) -> InitialSnapshot {
+        let mut mods: Vec<ActiveModSnapshot> = self
+            .active_mods
+            .iter()
+            .map(|(&(entity, inst_mod), info)| ActiveModSnapshot {
+                entity_key: self.unique(entity),
+                inst_mod,
+                target: info.target,
+                ability: info.ability,
+                mod_local: info.mod_local,
+                caster: info.caster,
+            })
+            .collect();
+        mods.sort_by_key(|m| (m.target, m.ability, m.mod_local, m.entity_key, m.inst_mod));
+
+        let mut gfvs: Vec<GfvSnapshot> = self
+            .gfv_state
+            .iter()
+            .filter_map(|(&(owner, ability, key), &val)| {
+                let target = match entity_type(owner) {
+                    ENTITY_AVATAR => Target::Entity(self.unique(owner)),
+                    ENTITY_TEAM => Target::Team,
+                    _ => return None,
+                };
+                Some(GfvSnapshot {
+                    target,
+                    ability,
+                    key,
+                    val,
+                })
+            })
+            .collect();
+        gfvs.sort_by_key(|g| (g.target, g.ability, g.key));
+
+        InitialSnapshot {
+            active: self.active_avatar.map(|entity| self.unique(entity)),
+            mods,
+            gfvs,
+        }
+    }
+
+    /// A client to server command. Returns casts, hits, and state telemetry in wire order.
+    pub fn on_command(&mut self, cmd_id: u16, body: &[u8]) -> Vec<Tracked> {
+        let mut tracked = Vec::new();
         let Some(message) = Message::parse(body) else {
-            return events;
+            return tracked;
         };
         if cmd_id != self.profile.union.cmd {
-            self.on_single(cmd_id, &message, &mut events);
-            return events;
+            self.on_single(cmd_id, &message, &mut tracked);
+            return tracked;
         }
 
         let union = self.profile.union.clone();
@@ -273,24 +437,26 @@ impl Tracker {
             // The body is absent when the wrapped command is empty.
             let body = Message::parse(entry.bytes(union.body).unwrap_or(&[]));
             if let (Some(cmd_id), Some(message)) = (cmd_id, body) {
-                self.on_single(cmd_id, &message, &mut events);
+                self.on_single(cmd_id, &message, &mut tracked);
             }
         }
-        events
+        tracked
     }
 
     /// A server to client command: learns avatar abilities the server synced directly (when the
-    /// client does not send `add_ability` invokes for already-initialized entities).
-    pub fn on_server_command(&mut self, cmd_id: u16, body: &[u8]) {
+    /// client does not send `add_ability` invokes for already-initialized entities) and tracks
+    /// active avatar switches.
+    pub fn on_server_command(&mut self, cmd_id: u16, body: &[u8]) -> Vec<TelemetryEvent> {
+        let mut telemetry = Vec::new();
         if self.profile.server_abilities.is_none() {
-            return;
+            return telemetry;
         }
         let Some(message) = Message::parse(body) else {
-            return;
+            return telemetry;
         };
         if cmd_id != self.profile.union.cmd {
-            self.on_server_single(cmd_id, &message);
-            return;
+            self.on_server_single(cmd_id, &message, &mut telemetry);
+            return telemetry;
         }
 
         let union = self.profile.union.clone();
@@ -300,12 +466,27 @@ impl Tracker {
                 .and_then(|id| u16::try_from(id).ok());
             let body = Message::parse(entry.bytes(union.body).unwrap_or(&[]));
             if let (Some(cmd_id), Some(message)) = (cmd_id, body) {
-                self.on_server_single(cmd_id, &message);
+                self.on_server_single(cmd_id, &message, &mut telemetry);
             }
+        }
+        telemetry
+    }
+
+    fn record_active_avatar(&mut self, entity: u32, telemetry: &mut Vec<TelemetryEvent>) {
+        if self.active_avatar != Some(entity) {
+            self.active_avatar = Some(entity);
+            telemetry.push(TelemetryEvent::Switch {
+                entity: self.unique(entity),
+            });
         }
     }
 
-    fn on_server_single(&mut self, cmd_id: u16, message: &Message) {
+    fn on_server_single(
+        &mut self,
+        cmd_id: u16,
+        message: &Message,
+        telemetry: &mut Vec<TelemetryEvent>,
+    ) {
         let Some(server) = self.profile.server_abilities.clone() else {
             return;
         };
@@ -316,6 +497,12 @@ impl Tracker {
                 let Some(entity) = avatar.uint32(server.team_entity) else {
                     continue;
                 };
+                if server.team_on_scene != 0
+                    && entity_type(entity) == ENTITY_AVATAR
+                    && avatar.varint(server.team_on_scene) == Some(1)
+                {
+                    self.record_active_avatar(entity, telemetry);
+                }
                 if let Some(block) = avatar.message(server.control_block) {
                     for embryo in block.messages(server.embryo) {
                         if let (Some(instance), Some(name)) = (
@@ -331,12 +518,20 @@ impl Tracker {
                 }
             }
         } else if cmd_id == server.appear_cmd {
+            let vision = (server.appear_vision != 0)
+                .then(|| message.varint(server.appear_vision))
+                .flatten();
             for info in message.messages(server.appear_entity_list) {
                 let Some(entity) = info.uint32(server.appear_entity_id) else {
                     continue;
                 };
                 if entity_type(entity) != ENTITY_AVATAR {
                     continue;
+                }
+                if let Some(vision) = vision
+                    && (vision == server.vision_replace || self.active_avatar.is_none())
+                {
+                    self.record_active_avatar(entity, telemetry);
                 }
                 if let Some(sync) = info
                     .message(server.appear_ability_wrapper)
@@ -373,7 +568,7 @@ impl Tracker {
         }
     }
 
-    fn on_single(&mut self, cmd_id: u16, message: &Message, events: &mut Vec<Event>) {
+    fn on_single(&mut self, cmd_id: u16, message: &Message, tracked: &mut Vec<Tracked>) {
         let profile = &self.profile;
         if cmd_id == profile.skill_cast.cmd {
             let (caster, skill) = (profile.skill_cast.caster, profile.skill_cast.skill);
@@ -381,7 +576,7 @@ impl Tracker {
                 if self.skills.entry(entity).or_default().insert(skill) {
                     self.revision += 1;
                 }
-                events.push(Event::Cast { entity, skill });
+                tracked.push(Tracked::Event(Event::Cast { entity, skill }));
             }
         } else if cmd_id == profile.gadget_create.cmd {
             let create = &profile.gadget_create;
@@ -395,16 +590,16 @@ impl Tracker {
         } else if cmd_id == profile.combat_invoke.cmd {
             if let Some(hit) = self.read_hit(message) {
                 self.note_gadget_hit(&hit);
-                events.push(Event::Hit(hit));
+                tracked.push(Tracked::Event(Event::Hit(hit)));
             }
         } else if cmd_id == profile.ability_invoke.cmd {
             if let Some(entry) = message.message(profile.ability_invoke.entry) {
-                self.on_ability_invoke(&entry);
+                self.on_ability_invoke(&entry, tracked);
             }
         } else if let Some(&field) = profile.ability_invoke.lists.get(&cmd_id) {
             let entries: Vec<_> = message.messages(field).collect();
             for entry in entries {
-                self.on_ability_invoke(&entry);
+                self.on_ability_invoke(&entry, tracked);
             }
         }
     }
@@ -486,28 +681,244 @@ impl Tracker {
         }
     }
 
-    fn on_ability_invoke(&mut self, entry: &Message) {
+    fn on_ability_invoke(&mut self, entry: &Message, tracked: &mut Vec<Tracked>) {
         let invoke = &self.profile.ability_invoke;
-        if entry.varint(invoke.kind) != Some(invoke.add_ability) {
+        let Some(kind) = entry.varint(invoke.kind) else {
             return;
-        }
+        };
         let Some(entity) = entry.uint32(invoke.entity) else {
             return;
         };
-        let Some(added) = entry
-            .message(invoke.data)
-            .and_then(|data| data.message(invoke.added))
+
+        if kind == invoke.add_ability {
+            let Some(added) = entry
+                .message(invoke.data)
+                .and_then(|data| data.message(invoke.added))
+            else {
+                return;
+            };
+            let name = added
+                .message(invoke.added_name)
+                .and_then(|name| name.uint32(invoke.name_hash));
+            let (Some(name), Some(instance)) = (name, added.uint32(invoke.added_instance)) else {
+                return;
+            };
+            self.record_ability(entity, instance, name);
+        } else if invoke.mod_change != 0 && kind == invoke.mod_change {
+            self.on_modifier_change(entity, entry, tracked);
+        } else if invoke.gfv_set != 0 && kind == invoke.gfv_set {
+            self.on_gfv_set(entity, entry, tracked);
+        } else if invoke.gfv_clear != 0 && kind == invoke.gfv_clear {
+            self.on_gfv_clear(entity, entry, tracked);
+        }
+    }
+
+    fn on_modifier_change(&mut self, entity: u32, entry: &Message, tracked: &mut Vec<Tracked>) {
+        let invoke = &self.profile.ability_invoke;
+        let head = (invoke.head != 0)
+            .then(|| entry.message(invoke.head))
+            .flatten();
+        let data = entry.message(invoke.data);
+
+        let is_del = invoke.mod_action != 0
+            && data.as_ref().and_then(|d| d.varint(invoke.mod_action)) == Some(invoke.mod_remove);
+        let inst_mod = head
+            .as_ref()
+            .and_then(|h| {
+                (invoke.head_inst_mod != 0)
+                    .then(|| h.uint32(invoke.head_inst_mod))
+                    .flatten()
+            })
+            .unwrap_or(0);
+
+        if is_del {
+            let Some(old) = self.active_mods.remove(&(entity, inst_mod)) else {
+                return;
+            };
+            tracked.push(Tracked::Telemetry(TelemetryEvent::Mod {
+                act: ModAction::Del,
+                entity_key: self.unique(entity),
+                inst_mod,
+                target: old.target,
+                ability: old.ability,
+                mod_local: old.mod_local,
+                caster: old.caster,
+            }));
+            return;
+        }
+
+        let inst_ab = head
+            .as_ref()
+            .and_then(|h| {
+                (invoke.head_inst_ab != 0)
+                    .then(|| h.uint32(invoke.head_inst_ab))
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mod_local = head
+            .as_ref()
+            .and_then(|h| {
+                (invoke.head_mod_local != 0)
+                    .then(|| h.uint32(invoke.head_mod_local))
+                    .flatten()
+            })
+            .filter(|&value| value != 0)
+            .or_else(|| {
+                data.as_ref().and_then(|d| {
+                    (invoke.mod_local != 0)
+                        .then(|| d.uint32(invoke.mod_local))
+                        .flatten()
+                })
+            })
+            .unwrap_or(0);
+        let caster = head
+            .as_ref()
+            .and_then(|h| {
+                (invoke.head_caster != 0)
+                    .then(|| h.uint32(invoke.head_caster))
+                    .flatten()
+            })
+            .filter(|&value| value != 0)
+            .unwrap_or(entity);
+        let parent_hash = data
+            .as_ref()
+            .and_then(|d| {
+                (invoke.mod_parent != 0)
+                    .then(|| d.message(invoke.mod_parent))
+                    .flatten()
+            })
+            .and_then(|parent| parent.uint32(invoke.name_hash))
+            .filter(|&hash| hash != 0);
+
+        let caster_owner = self.owner(caster);
+        let Some(ability) = parent_hash
+            .or_else(|| self.abilities.get(&(caster, inst_ab)).copied())
+            .or_else(|| self.abilities.get(&(entity, inst_ab)).copied())
+            .or_else(|| self.abilities.get(&(caster_owner, inst_ab)).copied())
         else {
             return;
         };
-        let name = added
-            .message(invoke.added_name)
-            .and_then(|name| name.uint32(invoke.name_hash));
-        let (Some(name), Some(instance)) = (name, added.uint32(invoke.added_instance)) else {
+
+        let caster_target = match entity_type(caster_owner) {
+            ENTITY_AVATAR => Some(Target::Entity(self.unique(caster_owner))),
+            ENTITY_TEAM => Some(Target::Team),
+            _ => None,
+        };
+        let target = match entity_type(entity) {
+            ENTITY_AVATAR => Target::Entity(self.unique(entity)),
+            ENTITY_TEAM => Target::Team,
+            ENTITY_MONSTER if caster_target.is_some() => Target::Monster,
+            _ => return,
+        };
+
+        let info = ActiveMod {
+            target,
+            ability,
+            mod_local,
+            caster: caster_target,
+        };
+        self.active_mods.insert((entity, inst_mod), info.clone());
+        tracked.push(Tracked::Telemetry(TelemetryEvent::Mod {
+            act: ModAction::Add,
+            entity_key: self.unique(entity),
+            inst_mod,
+            target: info.target,
+            ability: info.ability,
+            mod_local: info.mod_local,
+            caster: info.caster,
+        }));
+    }
+
+    fn on_gfv_set(&mut self, entity: u32, entry: &Message, tracked: &mut Vec<Tracked>) {
+        let invoke = &self.profile.ability_invoke;
+        if invoke.gfv_key == 0 {
+            return;
+        }
+        let Some(data) = entry.message(invoke.data) else {
+            return;
+        };
+        let Some(key) = data
+            .message(invoke.gfv_key)
+            .and_then(|name| name.uint32(invoke.name_hash))
+        else {
+            return;
+        };
+        let val = (invoke.gfv_val != 0)
+            .then(|| data.float(invoke.gfv_val))
+            .flatten()
+            .unwrap_or(0.0);
+        if !val.is_finite() {
+            return;
+        }
+
+        let owner = self.owner(entity);
+        let target = match entity_type(owner) {
+            ENTITY_AVATAR => Target::Entity(self.unique(owner)),
+            ENTITY_TEAM => Target::Team,
+            _ => return,
+        };
+
+        let inst_ab = (invoke.head != 0 && invoke.head_inst_ab != 0)
+            .then(|| {
+                entry
+                    .message(invoke.head)
+                    .and_then(|head| head.uint32(invoke.head_inst_ab))
+            })
+            .flatten()
+            .unwrap_or(0);
+        let ability = self.abilities.get(&(entity, inst_ab)).copied().unwrap_or(0);
+
+        if let Some(&prev) = self.gfv_state.get(&(owner, ability, key))
+            && (prev - val).abs() < 1e-6
+        {
+            return;
+        }
+        self.gfv_state.insert((owner, ability, key), val);
+        tracked.push(Tracked::Telemetry(TelemetryEvent::Gfv {
+            act: GfvAction::Set,
+            target,
+            ability,
+            key,
+            val: Some(val),
+        }));
+    }
+
+    fn on_gfv_clear(&mut self, entity: u32, entry: &Message, tracked: &mut Vec<Tracked>) {
+        let invoke = &self.profile.ability_invoke;
+        if invoke.gfv_key == 0 {
+            return;
+        }
+        let Some(key) = entry
+            .message(invoke.data)
+            .and_then(|data| data.message(invoke.gfv_key))
+            .and_then(|name| name.uint32(invoke.name_hash))
+        else {
             return;
         };
 
-        self.record_ability(entity, instance, name);
+        let owner = self.owner(entity);
+        let target = match entity_type(owner) {
+            ENTITY_AVATAR => Target::Entity(self.unique(owner)),
+            ENTITY_TEAM => Target::Team,
+            _ => return,
+        };
+
+        let mut cleared: Vec<u32> = self
+            .gfv_state
+            .keys()
+            .filter_map(|&(o, ab, k)| (o == owner && k == key).then_some(ab))
+            .collect();
+        cleared.sort_unstable();
+        for ability in cleared {
+            self.gfv_state.remove(&(owner, ability, key));
+            tracked.push(Tracked::Telemetry(TelemetryEvent::Gfv {
+                act: GfvAction::Clr,
+                target,
+                ability,
+                key,
+                val: None,
+            }));
+        }
     }
 
     /// Follows a summon or projectile back to whatever created it, normally an avatar.
@@ -717,6 +1128,79 @@ pub mod testing {
         (4469, bytes(2, &info))
     }
 
+    /// `SceneEntityAppearNotify` (4469) with an explicit `VisionType` (e.g. 3 = `VISION_REPLACE`).
+    pub fn entity_switch(entity: u32, vision: u64) -> (u16, Vec<u8>) {
+        let info = varint(2, entity.into());
+        (4469, [bytes(2, &info), varint(9, vision)].concat())
+    }
+
+    /// `AbilityInvocationsNotify` (4433) adding a modifier (`kind = 1, action = 0`).
+    pub fn mod_add(
+        entity: u32,
+        inst_mod: u32,
+        inst_ab: u32,
+        mod_local: u32,
+        caster: Option<u32>,
+        parent_ability: Option<&str>,
+    ) -> (u16, Vec<u8>) {
+        let mut head = [
+            varint(2, mod_local.into()),
+            varint(9, inst_mod.into()),
+            varint(14, inst_ab.into()),
+        ]
+        .concat();
+        if let Some(caster) = caster {
+            head.extend(varint(8, caster.into()));
+        }
+        let mut data = Vec::new();
+        if let Some(parent) = parent_ability {
+            data.extend(bytes(6, &varint(2, name_hash(parent).into())));
+        }
+        let entry = [
+            varint(1, 1),
+            bytes(2, &data),
+            bytes(5, &head),
+            varint(7, entity.into()),
+        ]
+        .concat();
+        (4433, bytes(14, &entry))
+    }
+
+    /// `AbilityInvocationsNotify` (4433) removing a modifier (`kind = 1, action = 1`).
+    pub fn mod_del(entity: u32, inst_mod: u32) -> (u16, Vec<u8>) {
+        let head = varint(9, inst_mod.into());
+        let data = varint(9, 1);
+        let entry = [
+            varint(1, 1),
+            bytes(2, &data),
+            bytes(5, &head),
+            varint(7, entity.into()),
+        ]
+        .concat();
+        (4433, bytes(14, &entry))
+    }
+
+    /// `AbilityInvocationsNotify` (4433) setting a GlobalFloatValue (`kind = 4`).
+    pub fn gfv_set(entity: u32, inst_ab: u32, key: u32, val: f32) -> (u16, Vec<u8>) {
+        let head = varint(14, inst_ab.into());
+        let data = [bytes(1, &varint(2, key.into())), float(3, val)].concat();
+        let entry = [
+            varint(1, 4),
+            bytes(2, &data),
+            bytes(5, &head),
+            varint(7, entity.into()),
+        ]
+        .concat();
+        (4433, bytes(14, &entry))
+    }
+
+    /// `AbilityInvocationsNotify` (4433) clearing a GlobalFloatValue (`kind = 7`).
+    pub fn gfv_clear(entity: u32, key: u32) -> (u16, Vec<u8>) {
+        let data = bytes(1, &varint(2, key.into()));
+        let entry = [varint(1, 7), bytes(2, &data), varint(7, entity.into())].concat();
+        (4433, bytes(14, &entry))
+    }
+
     pub struct HitSpec {
         pub attacker: u32,
         pub target: u32,
@@ -811,7 +1295,25 @@ mod tests {
     }
 
     fn feed(tracker: &mut Tracker, command: (u16, Vec<u8>)) -> Vec<Event> {
-        tracker.on_command(command.0, &command.1)
+        tracker
+            .on_command(command.0, &command.1)
+            .into_iter()
+            .filter_map(|item| match item {
+                Tracked::Event(event) => Some(event),
+                Tracked::Telemetry(_) => None,
+            })
+            .collect()
+    }
+
+    fn feed_telemetry(tracker: &mut Tracker, command: (u16, Vec<u8>)) -> Vec<TelemetryEvent> {
+        tracker
+            .on_command(command.0, &command.1)
+            .into_iter()
+            .filter_map(|item| match item {
+                Tracked::Telemetry(ev) => Some(ev),
+                Tracked::Event(_) => None,
+            })
+            .collect()
     }
 
     fn only_hit(tracker: &mut Tracker, spec: HitSpec) -> Seen {
@@ -1074,5 +1576,154 @@ mod tests {
                 local: 529,
             })
         );
+    }
+
+    #[test]
+    fn switches_modifiers_and_global_values_are_tracked_and_filtered() {
+        const OTHER: u32 = 0x0800_000a;
+        const TEAM: u32 = 0x4800_0001;
+        let mut tracker = tracker();
+
+        // Active avatar switches via SceneEntityAppearNotify (4469): initial appear sets active,
+        // repeated appear deduplicates, VISION_REPLACE (3) switches, non-avatar is ignored.
+        let (cmd, body) = entity_switch(AVATAR, 9);
+        assert_eq!(
+            tracker.on_server_command(cmd, &body),
+            [TelemetryEvent::Switch {
+                entity: u64::from(AVATAR)
+            }]
+        );
+        assert!(tracker.on_server_command(cmd, &body).is_empty());
+        let (cmd, body) = entity_switch(MONSTER, 3);
+        assert!(tracker.on_server_command(cmd, &body).is_empty());
+        let (cmd, body) = entity_switch(OTHER, 3);
+        assert_eq!(
+            tracker.on_server_command(cmd, &body),
+            [TelemetryEvent::Switch {
+                entity: u64::from(OTHER)
+            }]
+        );
+
+        // Announced abilities + gadget ownership.
+        feed(&mut tracker, announce(AVATAR, 5, "Avatar_Nicole_ElementalArt"));
+        feed(&mut tracker, announce(TEAM, 2, "Relic_6.6_Nicole"));
+        feed(&mut tracker, gadget(SUMMON, 41089013, AVATAR));
+
+        // Avatar self modifier add & del.
+        let added = feed_telemetry(
+            &mut tracker,
+            mod_add(AVATAR, 10, 5, 15, None, None),
+        );
+        assert_eq!(
+            added,
+            [TelemetryEvent::Mod {
+                act: ModAction::Add,
+                entity_key: u64::from(AVATAR),
+                inst_mod: 10,
+                target: Target::Entity(u64::from(AVATAR)),
+                ability: name_hash("Avatar_Nicole_ElementalArt"),
+                mod_local: 15,
+                caster: Some(Target::Entity(u64::from(AVATAR))),
+            }]
+        );
+
+        // Team entity modifier -> Target::Team.
+        let team_mod = feed_telemetry(
+            &mut tracker,
+            mod_add(TEAM, 1, 2, 18, Some(AVATAR), None),
+        );
+        assert_eq!(
+            team_mod,
+            [TelemetryEvent::Mod {
+                act: ModAction::Add,
+                entity_key: u64::from(TEAM),
+                inst_mod: 1,
+                target: Target::Team,
+                ability: name_hash("Relic_6.6_Nicole"),
+                mod_local: 18,
+                caster: Some(Target::Entity(u64::from(AVATAR))),
+            }]
+        );
+
+        // Monster debuff cast by avatar's summon -> Target::Monster; monster self-mod -> ignored.
+        let debuff = feed_telemetry(
+            &mut tracker,
+            mod_add(MONSTER, 7, 0, 3, Some(SUMMON), Some("Avatar_Debuff_Ability")),
+        );
+        assert_eq!(
+            debuff,
+            [TelemetryEvent::Mod {
+                act: ModAction::Add,
+                entity_key: u64::from(MONSTER),
+                inst_mod: 7,
+                target: Target::Monster,
+                ability: name_hash("Avatar_Debuff_Ability"),
+                mod_local: 3,
+                caster: Some(Target::Entity(u64::from(AVATAR))),
+            }]
+        );
+        assert!(
+            feed_telemetry(
+                &mut tracker,
+                mod_add(MONSTER, 8, 0, 1, Some(MONSTER), Some("Monster_AI_Mod")),
+            )
+            .is_empty()
+        );
+
+        // GFV on avatar's summon attributes to owner avatar and deduplicates unchanged floats.
+        let gfv = feed_telemetry(&mut tracker, gfv_set(SUMMON, 0, 3499109537, 4.0));
+        assert_eq!(
+            gfv,
+            [TelemetryEvent::Gfv {
+                act: GfvAction::Set,
+                target: Target::Entity(u64::from(AVATAR)),
+                ability: 0,
+                key: 3499109537,
+                val: Some(4.0),
+            }]
+        );
+        assert!(
+            feed_telemetry(&mut tracker, gfv_set(SUMMON, 0, 3499109537, 4.0)).is_empty(),
+            "unchanged GFV must be deduplicated"
+        );
+
+        // Snapshot captures active avatar, active mods, and active GFVs.
+        let snap = tracker.snapshot();
+        assert_eq!(snap.active, Some(u64::from(OTHER)));
+        assert_eq!(snap.mods.len(), 3);
+        assert_eq!(snap.gfvs.len(), 1);
+        assert_eq!(snap.gfvs[0].val, 4.0);
+
+        // Removing modifier resolves ability/local from active_mods; clearing GFV emits Clr once.
+        let removed = feed_telemetry(&mut tracker, mod_del(AVATAR, 10));
+        assert_eq!(
+            removed,
+            [TelemetryEvent::Mod {
+                act: ModAction::Del,
+                entity_key: u64::from(AVATAR),
+                inst_mod: 10,
+                target: Target::Entity(u64::from(AVATAR)),
+                ability: name_hash("Avatar_Nicole_ElementalArt"),
+                mod_local: 15,
+                caster: Some(Target::Entity(u64::from(AVATAR))),
+            }]
+        );
+        let cleared = feed_telemetry(&mut tracker, gfv_clear(AVATAR, 3499109537));
+        assert_eq!(
+            cleared,
+            [TelemetryEvent::Gfv {
+                act: GfvAction::Clr,
+                target: Target::Entity(u64::from(AVATAR)),
+                ability: 0,
+                key: 3499109537,
+                val: None,
+            }]
+        );
+        // Clearing an already-absent GFV emits nothing.
+        assert!(feed_telemetry(&mut tracker, gfv_clear(AVATAR, 3499109537)).is_empty());
+
+        // New connection clears all tracked telemetry state.
+        tracker.new_connection();
+        assert_eq!(tracker.snapshot(), InitialSnapshot::default());
     }
 }

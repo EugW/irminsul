@@ -1,18 +1,23 @@
 //! Keeps the events of the fights played, names them for the meter, and writes recordings.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::data::Data;
-use super::events::{AvatarFacts, Event, Seen, Tracker};
+use super::events::{
+    ActiveModSnapshot, AvatarFacts, Event, GfvAction, GfvSnapshot, InitialSnapshot, ModAction,
+    Seen, Target, TelemetryEvent, Tracked, Tracker,
+};
 use super::meter::{Names, Row, RowKind};
 use super::table::HitTable;
 
 /// The most hits and casts kept. Left recording for hours of play, the oldest go.
 const MAX_EVENTS: usize = 100_000;
+/// The most telemetry events kept; older entries fold into `initial` if exceeded.
+const MAX_TELEMETRY: usize = 200_000;
 
 pub struct Recorder {
     tracker: Tracker,
@@ -23,7 +28,13 @@ pub struct Recorder {
     /// Client packets the capture missed since it started: hits may be missing with them.
     lost_packets: u64,
 
-    events: Vec<(f64, Event)>,
+    events: Vec<(f64, u64, Event)>,
+    /// State-change telemetry (`switch`, `mod`, `gfv`) kept separately from meter `events`/`rows`.
+    telemetry: Vec<(f64, u64, TelemetryEvent)>,
+    /// Pre-recording snapshot captured when recording starts or after `clear()`.
+    initial: Option<InitialSnapshot>,
+    /// Monotonic sequence number preserving wire order across `events` and `telemetry`.
+    seq: u64,
     /// What each event came to, and its name: made when asked for. Those of the current
     /// connection are made again when it says something that changes them.
     seen: Vec<Seen>,
@@ -51,6 +62,9 @@ impl Recorder {
             recording: true,
             lost_packets: 0,
             events: Vec::new(),
+            telemetry: Vec::new(),
+            initial: None,
+            seq: 0,
             seen: Vec::new(),
             rows: Vec::new(),
             session_start: 0,
@@ -87,6 +101,9 @@ impl Recorder {
     /// While not recording, hits and casts are not kept, but entities are still followed so a
     /// later hit can be explained.
     pub fn set_recording(&mut self, recording: bool) {
+        if recording && !self.recording && self.events.is_empty() && self.telemetry.is_empty() {
+            self.initial = Some(self.tracker.snapshot());
+        }
         self.recording = recording;
     }
 
@@ -104,6 +121,12 @@ impl Recorder {
         self.seen.clear();
         self.rows.clear();
         self.past_avatars.clear();
+        self.telemetry.clear();
+        self.initial = if self.recording {
+            Some(self.tracker.snapshot())
+        } else {
+            None
+        };
         self.session_start = 0;
     }
 
@@ -112,20 +135,36 @@ impl Recorder {
         self.refresh();
         self.past_avatars.extend(self.tracker.avatars());
         self.session_start = self.events.len();
+        if self.events.is_empty() {
+            self.telemetry.clear();
+            self.initial = None;
+        }
         self.tracker.new_connection();
         self.built = self.tracker.revision();
     }
 
     /// A client to server command, with the time it was captured at in seconds.
     pub fn on_command(&mut self, cmd_id: u16, body: &[u8], t: f64) {
-        for event in self.tracker.on_command(cmd_id, body) {
-            self.keep(t, event);
+        for item in self.tracker.on_command(cmd_id, body) {
+            match item {
+                Tracked::Event(event) => self.keep(t, event),
+                Tracked::Telemetry(ev) => self.keep_telemetry(t, ev),
+            }
         }
     }
 
-    /// A server to client command: learns avatar abilities synced directly by the server.
-    pub fn on_server_command(&mut self, cmd_id: u16, body: &[u8]) {
-        self.tracker.on_server_command(cmd_id, body);
+    /// A server to client command: learns avatar abilities synced directly by the server and
+    /// tracks active avatar switches.
+    pub fn on_server_command(&mut self, cmd_id: u16, body: &[u8], t: f64) {
+        for ev in self.tracker.on_server_command(cmd_id, body) {
+            self.keep_telemetry(t, ev);
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        let seq = self.seq;
+        self.seq += 1;
+        seq
     }
 
     fn keep(&mut self, t: f64, event: Event) {
@@ -140,7 +179,24 @@ impl Recorder {
             self.rows.drain(..dropped.min(self.rows.len()));
             self.session_start = self.session_start.saturating_sub(dropped);
         }
-        self.events.push((t, event));
+        let seq = self.next_seq();
+        self.events.push((t, seq, event));
+    }
+
+    fn keep_telemetry(&mut self, t: f64, event: TelemetryEvent) {
+        if !self.recording {
+            return;
+        }
+        if self.telemetry.len() >= MAX_TELEMETRY {
+            let dropped = MAX_TELEMETRY / 10;
+            let mut folded = FoldedInitial::from_snapshot(self.initial.as_ref());
+            for (_, _, ev) in self.telemetry.drain(..dropped) {
+                folded.apply(&ev);
+            }
+            self.initial = Some(folded.into_snapshot());
+        }
+        let seq = self.next_seq();
+        self.telemetry.push((t, seq, event));
     }
 
     /// Makes the rows of the events that have none yet. A character identified late, or a
@@ -160,7 +216,7 @@ impl Recorder {
         let names = Names::new(&self.table, &avatars, self.tracker.gadget_hits());
         let (seen, rows): (Vec<Seen>, Vec<Row>) = self.events[self.rows.len()..]
             .iter()
-            .map(|(t, event)| {
+            .map(|(t, _, event)| {
                 let seen = self.tracker.seen(event);
                 let row = names.row(*t, event, &seen);
                 (seen, row)
@@ -181,16 +237,26 @@ impl Recorder {
     /// The file says of every hit only what the game said: who dealt it, for how much, and
     /// what it named as its source. Which talent that is, is for the reader to work out from
     /// game data, so a file stays good when that data is corrected. The names the meter gave
-    /// (`who`, `what`) are in it as notes for people. Times count from the first event.
+    /// (`who`, `what`) are in it as notes for people. Version 3 adds active-avatar switches,
+    /// filtered modifier lifecycle events, deduplicated GlobalFloatValue updates, and an
+    /// optional `initial` snapshot of pre-recording state. Times count from the first event.
     pub fn export(&mut self) -> String {
         self.refresh();
-        let origin = self.events.first().map_or(0.0, |event| event.0);
+        let origin = self
+            .events
+            .first()
+            .map(|event| event.0)
+            .or_else(|| self.telemetry.first().map(|ev| ev.0))
+            .unwrap_or(0.0);
         let seconds = |t: f64| ((t - origin) * 1000.0).round() / 1000.0;
 
         let mut entities: HashSet<u64> = HashSet::new();
-        let mut events = Vec::with_capacity(self.events.len());
+        let mut folded = FoldedInitial::from_snapshot(self.initial.as_ref());
+        let mut merged: Vec<(f64, u64, Value)> =
+            Vec::with_capacity(self.events.len() + self.telemetry.len());
+
         for index in 0..self.events.len() {
-            let (t, event) = &self.events[index];
+            let (t, seq, event) = &self.events[index];
             let (seen, row) = (&self.seen[index], &self.rows[index]);
             entities.insert(seen.who);
             entities.extend(&seen.contributors);
@@ -226,8 +292,82 @@ impl Recorder {
             if row.kind == RowKind::Hit || row.avatar != 0 {
                 item["who"] = json!(row.character);
             }
-            events.push(item);
+            merged.push((*t, *seq, item));
         }
+
+        for (t, seq, ev) in &self.telemetry {
+            if *t < origin {
+                folded.apply(ev);
+                continue;
+            }
+            let item = match ev {
+                TelemetryEvent::Switch { entity } => {
+                    entities.insert(*entity);
+                    json!({
+                        "type": "switch",
+                        "t": seconds(*t),
+                        "entity": entity,
+                    })
+                }
+                TelemetryEvent::Mod {
+                    act,
+                    target,
+                    ability,
+                    mod_local,
+                    caster,
+                    ..
+                } => {
+                    if let Some(id) = target.entity() {
+                        entities.insert(id);
+                    }
+                    let mut obj = Map::new();
+                    obj.insert("type".into(), json!("mod"));
+                    obj.insert("t".into(), json!(seconds(*t)));
+                    obj.insert("act".into(), json!(act));
+                    obj.insert("target".into(), json!(target));
+                    obj.insert("ability".into(), json!(ability));
+                    obj.insert("mod".into(), json!(mod_local));
+                    if let Some(caster) = *caster
+                        && caster != *target
+                    {
+                        if let Some(id) = caster.entity() {
+                            entities.insert(id);
+                        }
+                        obj.insert("caster".into(), json!(caster));
+                    }
+                    Value::Object(obj)
+                }
+                TelemetryEvent::Gfv {
+                    act,
+                    target,
+                    ability,
+                    key,
+                    val,
+                } => {
+                    if let Some(id) = target.entity() {
+                        entities.insert(id);
+                    }
+                    let mut obj = Map::new();
+                    obj.insert("type".into(), json!("gfv"));
+                    obj.insert("t".into(), json!(seconds(*t)));
+                    obj.insert("act".into(), json!(act));
+                    obj.insert("target".into(), json!(target));
+                    obj.insert("ability".into(), json!(ability));
+                    obj.insert("key".into(), json!(key));
+                    if let Some(v) = *val {
+                        obj.insert("val".into(), json!(round_gfv(v)));
+                    }
+                    Value::Object(obj)
+                }
+            };
+            merged.push((*t, *seq, item));
+        }
+
+        merged.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let events: Vec<Value> = merged.into_iter().map(|(_, _, item)| item).collect();
+
+        let effective_initial = folded.into_snapshot();
+        let initial = initial_to_json(&effective_initial, &mut entities);
 
         let avatars: Vec<AvatarFacts> = self
             .past_avatars
@@ -239,7 +379,7 @@ impl Recorder {
 
         let export = Export {
             format: "gi-rotation",
-            version: 2,
+            version: 3,
             source: format!(
                 "irminsul {}, data {} of game data {}",
                 env!("CARGO_PKG_VERSION"),
@@ -251,13 +391,168 @@ impl Recorder {
             ),
             game: self.tracker.game_version(),
             avatars,
+            initial,
             events,
         };
         serde_json::to_string(&export).expect("a recording is plain data")
     }
 }
 
-/// The `gi-rotation` format, version 2.
+fn round_gfv(val: f32) -> f64 {
+    (f64::from(val) * 100_000.0).round() / 100_000.0
+}
+
+fn initial_to_json(snapshot: &InitialSnapshot, entities: &mut HashSet<u64>) -> Option<Value> {
+    if snapshot.active.is_none() && snapshot.mods.is_empty() && snapshot.gfvs.is_empty() {
+        return None;
+    }
+    let mut obj = Map::new();
+    if let Some(active) = snapshot.active {
+        entities.insert(active);
+        obj.insert("active".into(), json!(active));
+    }
+    if !snapshot.mods.is_empty() {
+        let mods: Vec<Value> = snapshot
+            .mods
+            .iter()
+            .map(|m| {
+                if let Some(id) = m.target.entity() {
+                    entities.insert(id);
+                }
+                let mut item = Map::new();
+                item.insert("target".into(), json!(m.target));
+                item.insert("ability".into(), json!(m.ability));
+                item.insert("mod".into(), json!(m.mod_local));
+                if let Some(caster) = m.caster
+                    && caster != m.target
+                {
+                    if let Some(id) = caster.entity() {
+                        entities.insert(id);
+                    }
+                    item.insert("caster".into(), json!(caster));
+                }
+                Value::Object(item)
+            })
+            .collect();
+        obj.insert("mods".into(), Value::Array(mods));
+    }
+    if !snapshot.gfvs.is_empty() {
+        let gfvs: Vec<Value> = snapshot
+            .gfvs
+            .iter()
+            .map(|g| {
+                if let Some(id) = g.target.entity() {
+                    entities.insert(id);
+                }
+                json!({
+                    "target": g.target,
+                    "ability": g.ability,
+                    "key": g.key,
+                    "val": round_gfv(g.val),
+                })
+            })
+            .collect();
+        obj.insert("gfvs".into(), Value::Array(gfvs));
+    }
+    Some(Value::Object(obj))
+}
+
+#[derive(Default)]
+struct FoldedInitial {
+    active: Option<u64>,
+    mods: HashMap<(u64, u32), ActiveModSnapshot>,
+    gfvs: HashMap<(Target, u32, u32), f32>,
+}
+
+impl FoldedInitial {
+    fn from_snapshot(snapshot: Option<&InitialSnapshot>) -> Self {
+        let mut out = Self::default();
+        let Some(snapshot) = snapshot else {
+            return out;
+        };
+        out.active = snapshot.active;
+        for m in &snapshot.mods {
+            out.mods.insert((m.entity_key, m.inst_mod), m.clone());
+        }
+        for g in &snapshot.gfvs {
+            out.gfvs.insert((g.target, g.ability, g.key), g.val);
+        }
+        out
+    }
+
+    fn apply(&mut self, event: &TelemetryEvent) {
+        match event {
+            TelemetryEvent::Switch { entity } => {
+                self.active = Some(*entity);
+            }
+            TelemetryEvent::Mod {
+                act,
+                entity_key,
+                inst_mod,
+                target,
+                ability,
+                mod_local,
+                caster,
+            } => match act {
+                ModAction::Add => {
+                    self.mods.insert(
+                        (*entity_key, *inst_mod),
+                        ActiveModSnapshot {
+                            entity_key: *entity_key,
+                            inst_mod: *inst_mod,
+                            target: *target,
+                            ability: *ability,
+                            mod_local: *mod_local,
+                            caster: *caster,
+                        },
+                    );
+                }
+                ModAction::Del => {
+                    self.mods.remove(&(*entity_key, *inst_mod));
+                }
+            },
+            TelemetryEvent::Gfv {
+                act,
+                target,
+                ability,
+                key,
+                val,
+            } => match act {
+                GfvAction::Set => {
+                    if let Some(val) = *val {
+                        self.gfvs.insert((*target, *ability, *key), val);
+                    }
+                }
+                GfvAction::Clr => {
+                    self.gfvs.remove(&(*target, *ability, *key));
+                }
+            },
+        }
+    }
+
+    fn into_snapshot(self) -> InitialSnapshot {
+        let mut mods: Vec<ActiveModSnapshot> = self.mods.into_values().collect();
+        mods.sort_by_key(|m| (m.target, m.ability, m.mod_local, m.entity_key, m.inst_mod));
+        let mut gfvs: Vec<GfvSnapshot> = self
+            .gfvs
+            .into_iter()
+            .map(|((target, ability, key), val)| GfvSnapshot {
+                target,
+                ability,
+                key,
+                val,
+            })
+            .collect();
+        gfvs.sort_by_key(|g| (g.target, g.ability, g.key));
+        InitialSnapshot {
+            active: self.active,
+            mods,
+            gfvs,
+        }
+    }
+}
+
+/// The `gi-rotation` format, version 3.
 #[derive(Serialize)]
 struct Export<'a> {
     format: &'static str,
@@ -268,8 +563,10 @@ struct Export<'a> {
     game: &'a str,
     /// The avatar entities of the events, with what tells which characters they are.
     avatars: Vec<AvatarFacts>,
-    /// Casts `{type, t, entity, skill}` and hits `{type, t, attacker, damage, crit, element,
-    /// contributors}` with the fields of the hit's `Origin`. `who` and `what` are notes.
+    /// Active avatar, modifiers, and GlobalValues already in effect when the recording begins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initial: Option<Value>,
+    /// Casts, hits, switches, modifiers, and GlobalValue updates in chronological order.
     events: Vec<Value>,
 }
 
@@ -764,7 +1061,8 @@ mod tests {
 
         let export: Value = serde_json::from_str(&recorder.export()).unwrap();
         assert_eq!(export["format"], "gi-rotation");
-        assert_eq!(export["version"], 2);
+        assert_eq!(export["version"], 3);
+        assert!(export.get("initial").is_none());
         assert_eq!(export["game"], "7.2");
         let entity = u64::from(ZIBAI_ENTITY);
         assert_eq!(
@@ -891,9 +1189,9 @@ mod tests {
             &[(18, "Avatar_Nicole_Attack01")],
             &[(37, "Avatar_Nicole_Constellation_2")],
         )]);
-        recorder.on_server_command(cmd, &body);
+        recorder.on_server_command(cmd, &body, 0.0);
         let (cmd, body) = entity_appear(NICOLE_ENTITY, &[(19, "Avatar_Nicole_Attack02")]);
-        recorder.on_server_command(cmd, &body);
+        recorder.on_server_command(cmd, &body, 0.0);
 
         for (t, instance, local) in [(1.0, 18, 529), (2.0, 37, 35331), (3.0, 19, 529)] {
             feed(
@@ -918,5 +1216,145 @@ mod tests {
                 (NICOLE, vec!["s1.p2".to_owned()], true),
             ]
         );
+    }
+
+    #[test]
+    fn v3_telemetry_exports_initial_snapshot_and_chronological_events_without_affecting_meter() {
+        const TEAM: u32 = 0x4800_0001;
+        let mut recorder = recorder();
+
+        // While paused, pre-fight setup happens: Nicole is on field and activates Guidance + Team buff.
+        recorder.set_recording(false);
+        feed(
+            &mut recorder,
+            0.0,
+            announce(NICOLE_ENTITY, 10, "Avatar_Nicole_ElementalArt"),
+        );
+        feed(
+            &mut recorder,
+            0.0,
+            announce(SANDRONE_ENTITY, 11, "Avatar_MarionetteNew_ElementalArt"),
+        );
+        feed(&mut recorder, 0.0, announce(TEAM, 2, "Relic_6.6_Nicole"));
+        let (cmd, body) = entity_switch(NICOLE_ENTITY, 9);
+        recorder.on_server_command(cmd, &body, 0.5);
+        feed(
+            &mut recorder,
+            1.0,
+            mod_add(NICOLE_ENTITY, 1, 10, 15, None, None),
+        );
+        // A transient modifier that expires before recording starts must not remain in `initial`.
+        feed(
+            &mut recorder,
+            1.1,
+            mod_add(NICOLE_ENTITY, 2, 10, 14, None, None),
+        );
+        feed(&mut recorder, 1.2, mod_del(NICOLE_ENTITY, 2));
+        feed(
+            &mut recorder,
+            1.5,
+            gfv_set(NICOLE_ENTITY, 0, 3499109537, 4.0),
+        );
+
+        // Start recording: captures pre-fight snapshot, then records switch, mods, cast, and hit.
+        recorder.set_recording(true);
+        // Team mod added after recording starts but before first cast folds into `initial`.
+        feed(
+            &mut recorder,
+            4.0,
+            mod_add(TEAM, 5, 2, 18, Some(NICOLE_ENTITY), None),
+        );
+        // Switch + union(mod_add + cast + hit) at t=5.0 preserve exact wire order!
+        let (cmd, body) = entity_switch(SANDRONE_ENTITY, 3);
+        recorder.on_server_command(cmd, &body, 5.0);
+        feed(
+            &mut recorder,
+            5.0,
+            union(&[
+                mod_add(SANDRONE_ENTITY, 3, 11, 1, None, None),
+                cast(SANDRONE_ENTITY, 11332),
+                hit(HitSpec {
+                    element: 5,
+                    ..normal(SANDRONE_ENTITY)
+                }),
+            ]),
+        );
+        feed(&mut recorder, 6.0, mod_del(NICOLE_ENTITY, 1));
+        feed(&mut recorder, 6.5, gfv_clear(NICOLE_ENTITY, 3499109537));
+
+        // Meter rows still contain ONLY casts and hits (unaffected by telemetry).
+        let rows = recorder.rows().to_vec();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].kind, RowKind::Cast);
+        assert_eq!(rows[1].kind, RowKind::Hit);
+
+        let export: Value = serde_json::from_str(&recorder.export()).unwrap();
+        assert_eq!(export["version"], 3);
+
+        // Both Nicole (buff-only) and Sandrone are exported in `avatars`.
+        let avatar_entities: Vec<u64> = export["avatars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["entity"].as_u64().unwrap())
+            .collect();
+        assert!(avatar_entities.contains(&u64::from(NICOLE_ENTITY)));
+        assert!(avatar_entities.contains(&u64::from(SANDRONE_ENTITY)));
+
+        // `initial` has Nicole active, Nicole's active mod #15 + Team mod #18 (not the expired #14), and GFV 4.0.
+        assert_eq!(export["initial"]["active"], u64::from(NICOLE_ENTITY));
+        assert_eq!(
+            export["initial"]["mods"],
+            json!([
+                {
+                    "target": u64::from(NICOLE_ENTITY),
+                    "ability": name_hash("Avatar_Nicole_ElementalArt"),
+                    "mod": 15,
+                },
+                {
+                    "target": "team",
+                    "ability": name_hash("Relic_6.6_Nicole"),
+                    "mod": 18,
+                    "caster": u64::from(NICOLE_ENTITY),
+                }
+            ])
+        );
+        assert_eq!(
+            export["initial"]["gfvs"],
+            json!([
+                {
+                    "target": u64::from(NICOLE_ENTITY),
+                    "ability": 0,
+                    "key": 3499109537u64,
+                    "val": 4.0,
+                }
+            ])
+        );
+
+        // Timeline events start at t=0.0 (first cast/hit = 5.0) in exact wire order.
+        let types: Vec<(&str, f64)> = export["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|ev| (ev["type"].as_str().unwrap(), ev["t"].as_f64().unwrap()))
+            .collect();
+        assert_eq!(
+            types,
+            [
+                ("switch", 0.0),
+                ("mod", 0.0),
+                ("cast", 0.0),
+                ("hit", 0.0),
+                ("mod", 1.0),
+                ("gfv", 1.5),
+            ]
+        );
+        assert_eq!(export["events"][0]["entity"], u64::from(SANDRONE_ENTITY));
+        assert_eq!(export["events"][1]["act"], "add");
+        assert_eq!(export["events"][1]["mod"], 1);
+        assert_eq!(export["events"][4]["act"], "del");
+        assert_eq!(export["events"][4]["mod"], 15);
+        assert_eq!(export["events"][5]["act"], "clr");
+        assert!(export["events"][5].get("val").is_none());
     }
 }

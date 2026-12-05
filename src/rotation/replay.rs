@@ -119,7 +119,7 @@ fn replay(file: &[u8]) -> Replayed {
                         if repaired.direction == Direction::Sent {
                             recorder.on_command(command.command_id, body, record.seconds);
                         } else {
-                            recorder.on_server_command(command.command_id, body);
+                            recorder.on_server_command(command.command_id, body, record.seconds);
                             if let Some(listed) = matches_avatar_packet(&command) {
                                 avatars = avatars.max(listed.len());
                             } else if let Some(listed) = matches_item_packet(&command) {
@@ -188,7 +188,7 @@ fn a_recorded_fight_replays_into_the_hits_known_for_it() {
 
     // The recording has every event, and says nothing the game did not.
     let export: Value = serde_json::from_str(&replayed.export).unwrap();
-    assert_eq!(export["version"], 2);
+    assert_eq!(export["version"], 3);
     assert_eq!(events(&export, "hit").len(), hits.len());
     if let Ok(path) = std::env::var("IRMINSUL_REPLAY_EXPORT") {
         fs::write(path, &replayed.export).unwrap();
@@ -286,5 +286,99 @@ fn a_recorded_fight_replays_into_the_hits_known_for_it() {
                 "{name} is {got}, expected {want}, in {context}"
             );
         }
+    }
+}
+
+/// Replays a `packet_log` directory (written by `monitor::log_command`) through `Recorder`.
+#[test]
+#[ignore = "needs a packet_log directory: set IRMINSUL_REPLAY_PACKET_LOG"]
+fn a_packet_log_replays_into_a_v3_recording() {
+    use super::wire::Message;
+
+    let dir = std::env::var("IRMINSUL_REPLAY_PACKET_LOG")
+        .expect("IRMINSUL_REPLAY_PACKET_LOG: directory of logged command .bin files");
+    let prefix = std::env::var("IRMINSUL_REPLAY_PREFIX").unwrap_or_default();
+
+    let mut entries: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(&prefix) && name.ends_with(".bin")
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.file_name());
+
+    let mut recorder = Recorder::new().unwrap();
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some((ts_part, cmd_part)) = name.strip_suffix(".bin").and_then(|s| s.rsplit_once('-'))
+        else {
+            continue;
+        };
+        let Ok(cmd_id) = cmd_part.parse::<u16>() else {
+            continue;
+        };
+        if ts_part.len() < 19 {
+            continue;
+        }
+        let hh: f64 = ts_part[11..13].parse().unwrap_or(0.0);
+        let mm: f64 = ts_part[14..16].parse().unwrap_or(0.0);
+        let ss: f64 = ts_part[17..].parse().unwrap_or(0.0);
+        let t = hh * 3600.0 + mm * 60.0 + ss;
+
+        let raw = fs::read(entry.path()).unwrap();
+        // `log_command` writes PacketHead + body concatenated; both directions share the
+        // PacketHead layout (varint field 3 + ms timestamp field 6), so strip it first.
+        let body = if raw.first() == Some(&0x18) {
+            [9usize, 10, 11, 12, 8]
+                .into_iter()
+                .find(|&h| {
+                    h <= raw.len()
+                        && Message::parse(&raw[..h]).is_some_and(|head| {
+                            head.varint(3).is_some()
+                                && head.varint(6).is_some_and(|ms| ms > 1_700_000_000_000)
+                        })
+                        && Message::parse(&raw[h..]).is_some()
+                })
+                .map(|h| &raw[h..])
+        } else {
+            None
+        }
+        .or_else(|| {
+            (0..=raw.len().min(16))
+                .find(|&h| {
+                    (h == 0 || Message::parse(&raw[..h]).is_some())
+                        && Message::parse(&raw[h..]).is_some()
+                })
+                .map(|h| &raw[h..])
+        });
+        let Some(body) = body else {
+            continue;
+        };
+        if matches!(cmd_id, 1144 | 4469) {
+            recorder.on_server_command(cmd_id, body, t);
+        } else {
+            recorder.on_command(cmd_id, body, t);
+        }
+    }
+
+    let exported = recorder.export();
+    let export: Value = serde_json::from_str(&exported).unwrap();
+    assert_eq!(export["version"], 3);
+    println!(
+        "exported v3: {} avatars, {} hits, {} casts, {} switches, {} mods, {} gfvs, initial={}",
+        export["avatars"].as_array().map_or(0, Vec::len),
+        events(&export, "hit").len(),
+        events(&export, "cast").len(),
+        events(&export, "switch").len(),
+        events(&export, "mod").len(),
+        events(&export, "gfv").len(),
+        export.get("initial").is_some(),
+    );
+    if let Ok(path) = std::env::var("IRMINSUL_REPLAY_EXPORT") {
+        fs::write(path, &exported).unwrap();
     }
 }

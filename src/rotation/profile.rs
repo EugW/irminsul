@@ -80,6 +80,7 @@ pub struct Ability {
 /// Ability invokes reach the server singly (`cmd`) and as lists inside other commands
 /// (`lists`: command id -> the field holding the entries). The `add_ability` kind announces an
 /// ability of an entity: its name's hash and the instance number hits will name it by.
+/// `mod_change`, `gfv_set`, and `gfv_clear` carry modifier lifecycle and GlobalValue updates.
 #[derive(Clone, Debug, Deserialize)]
 pub struct AbilityInvoke {
     pub cmd: u16,
@@ -87,12 +88,40 @@ pub struct AbilityInvoke {
     pub lists: HashMap<u16, u32>,
     pub kind: u32,
     pub data: u32,
+    #[serde(default)]
+    pub head: u32,
     pub entity: u32,
     pub add_ability: u64,
     pub added: u32,
     pub added_name: u32,
     pub added_instance: u32,
     pub name_hash: u32,
+    #[serde(default)]
+    pub mod_change: u64,
+    #[serde(default)]
+    pub mod_action: u32,
+    #[serde(default)]
+    pub mod_remove: u64,
+    #[serde(default)]
+    pub mod_parent: u32,
+    #[serde(default)]
+    pub mod_local: u32,
+    #[serde(default)]
+    pub head_mod_local: u32,
+    #[serde(default)]
+    pub head_caster: u32,
+    #[serde(default)]
+    pub head_inst_mod: u32,
+    #[serde(default)]
+    pub head_inst_ab: u32,
+    #[serde(default)]
+    pub gfv_set: u64,
+    #[serde(default)]
+    pub gfv_clear: u64,
+    #[serde(default)]
+    pub gfv_key: u32,
+    #[serde(default)]
+    pub gfv_val: u32,
 }
 
 /// Server to client commands that list an avatar's abilities when the client does not announce
@@ -103,12 +132,18 @@ pub struct ServerAbilities {
     pub team_cmd: u16,
     pub team_avatar: u32,
     pub team_entity: u32,
+    #[serde(default)]
+    pub team_on_scene: u32,
     pub control_block: u32,
     pub embryo: u32,
     pub embryo_id: u32,
     pub embryo_hash: u32,
     pub sync_state: u32,
     pub appear_cmd: u16,
+    #[serde(default)]
+    pub appear_vision: u32,
+    #[serde(default)]
+    pub vision_replace: u64,
     pub appear_entity_list: u32,
     pub appear_entity_id: u32,
     pub appear_ability_wrapper: u32,
