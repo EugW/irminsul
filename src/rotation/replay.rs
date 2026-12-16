@@ -89,9 +89,17 @@ struct Replayed {
 }
 
 fn replay(file: &[u8]) -> Replayed {
+    use auto_artifactarium::GameCommand;
+    use flate2::read::GzDecoder;
+
+    use crate::player_data::PlayerData;
+
     let records = records(file);
     let mut sniffer = GameSniffer::new().set_initial_keys(keys());
     let mut conditioner = Conditioner::new();
+    static DATABASE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/game_data.gz"));
+    let db = anime_game_data::AnimeGameData::new_from_reader(GzDecoder::new(DATABASE)).unwrap();
+    let mut player_data = PlayerData::new(db);
     let mut recorder = Recorder::new().unwrap();
     let (mut avatars, mut items) = (0, 0);
 
@@ -120,10 +128,33 @@ fn replay(file: &[u8]) -> Replayed {
                             recorder.on_command(command.command_id, body, record.seconds);
                         } else {
                             recorder.on_server_command(command.command_id, body, record.seconds);
-                            if let Some(listed) = matches_avatar_packet(&command) {
-                                avatars = avatars.max(listed.len());
-                            } else if let Some(listed) = matches_item_packet(&command) {
-                                items = items.max(listed.len());
+                            let mut union_commands: Vec<GameCommand> = Vec::new();
+                            if let Some(entries) = recorder.unpack_union(command.command_id, body) {
+                                union_commands.extend(entries.into_iter().map(|(cmd_id, inner)| {
+                                    GameCommand {
+                                        command_id: cmd_id,
+                                        header_len: 0,
+                                        data_len: inner.len() as u32,
+                                        proto_data: inner.to_vec(),
+                                    }
+                                }));
+                            }
+                            let mut builds_updated = false;
+                            for candidate in
+                                std::iter::once(&command).chain(union_commands.iter())
+                            {
+                                if let Some(listed) = matches_avatar_packet(candidate) {
+                                    avatars = avatars.max(listed.len());
+                                    player_data.process_characters(&listed);
+                                    builds_updated = true;
+                                } else if let Some(listed) = matches_item_packet(candidate) {
+                                    items = items.max(listed.len());
+                                    player_data.process_items(&listed);
+                                    builds_updated = true;
+                                }
+                            }
+                            if builds_updated {
+                                recorder.set_player_builds(player_data.build_snapshot());
                             }
                         }
                     }
@@ -406,9 +437,10 @@ fn a_packet_log_replays_into_a_v3_recording() {
             continue;
         };
         let mut has_server_inner = false;
+        let is_server_cmd = |id: u16| matches!(id, 6295 | 23648 | 29234);
         if let Some(inner_list) = recorder.unpack_union(cmd_id, body) {
             for (inner_id, inner_body) in inner_list {
-                if matches!(inner_id, 1144 | 4469 | 5724) {
+                if is_server_cmd(inner_id) {
                     has_server_inner = true;
                 }
                 let inner_cmd = make_cmd(inner_id, inner_body.to_vec());
@@ -424,10 +456,10 @@ fn a_packet_log_replays_into_a_v3_recording() {
         if builds_updated {
             recorder.set_player_builds(player_data.build_snapshot());
         }
-        if matches!(cmd_id, 1144 | 4469 | 5724) || has_server_inner {
+        if is_server_cmd(cmd_id) || has_server_inner {
             recorder.on_server_command(cmd_id, body, t);
         }
-        if !matches!(cmd_id, 1144 | 4469 | 5724) {
+        if !is_server_cmd(cmd_id) {
             recorder.on_command(cmd_id, body, t);
         }
     }

@@ -218,7 +218,7 @@ mod tests {
         // Fails when a file in data/ was changed and data/manifest.py was not run.
         let data = Data::built_in().unwrap();
         assert!(data.serial > 0);
-        assert_eq!(data.profile.game, "7.2");
+        assert_eq!(data.profile.game, "7.3");
     }
 
     #[test]

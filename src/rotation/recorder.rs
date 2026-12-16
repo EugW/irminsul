@@ -1159,7 +1159,7 @@ mod tests {
         assert_eq!(export["format"], "gi-rotation");
         assert_eq!(export["version"], 3);
         assert!(export.get("initial").is_none());
-        assert_eq!(export["game"], "7.2");
+        assert_eq!(export["game"], "7.3");
         let entity = u64::from(ZIBAI_ENTITY);
         assert_eq!(
             export["avatars"],
@@ -1517,7 +1517,7 @@ mod tests {
         );
         recorder.set_player_builds(builds);
 
-        // Build a SceneTeamUpdateNotify (1144) carrying SceneEntityInfo -> SceneAvatarInfo
+        // Build a SceneTeamUpdateNotify (6295) carrying SceneEntityInfo -> SceneAvatarInfo
         // with a mid-session swapped artifact (9002) and R5 weapon (11511), plus talent lv 10.
         let prop_4001 = |lv: u32| {
             let prop_val = [varint(1, 4001), varint(2, lv.into()), varint(4, lv.into())].concat();
@@ -1554,21 +1554,21 @@ mod tests {
         ]
         .concat();
         let team_avatar = [
-            varint(9, ZIBAI_ENTITY.into()),
-            bytes(12, &entity_info),
-            varint(15, 1),
+            varint(1, ZIBAI_ENTITY.into()),
+            bytes(5, &entity_info),
+            varint(2, 1),
         ]
         .concat();
-        recorder.on_server_command(1144, &bytes(5, &team_avatar), 0.1);
+        recorder.on_server_command(6295, &bytes(10, &team_avatar), 0.1);
 
-        // Monster appears via 4469 with level 103.
+        // Monster appears via 23648 with level 103.
         let monster_info = [
             varint(1, 2),
             varint(2, MONSTER.into()),
             prop_4001(103),
         ]
         .concat();
-        recorder.on_server_command(4469, &bytes(2, &monster_info), 0.2);
+        recorder.on_server_command(23648, &bytes(7, &monster_info), 0.2);
 
         // Reset tracker (simulating recording a second fight in the same session).
         recorder.clear();

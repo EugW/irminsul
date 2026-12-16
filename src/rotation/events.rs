@@ -1251,7 +1251,7 @@ fn read_entity_level(info: &Message, props_field: u32) -> Option<u32> {
     None
 }
 
-/// Commands as the 7.2 client sends them (data/rotation_profile.json), for tests.
+/// Commands as the 7.3 client sends them (data/rotation_profile.json), for tests.
 #[cfg(test)]
 pub mod testing {
     use super::super::wire::build::{bytes, fixed32, float, varint, varint_bytes};
@@ -1266,18 +1266,18 @@ pub mod testing {
 
     pub fn cast(entity: u32, skill: u32) -> (u16, Vec<u8>) {
         (
-            21893,
-            [varint(13, entity.into()), varint(14, skill.into())].concat(),
+            20286,
+            [varint(7, entity.into()), varint(5, skill.into())].concat(),
         )
     }
 
     pub fn gadget(entity: u32, config: u32, owner: u32) -> (u16, Vec<u8>) {
         let body = [
-            varint(7, entity.into()),
-            varint(9, config.into()),
+            varint(11, entity.into()),
+            varint(12, config.into()),
             varint(2, owner.into()),
         ];
-        (3100, body.concat())
+        (20129, body.concat())
     }
 
     pub fn announce(entity: u32, instance: u32, ability: &str) -> (u16, Vec<u8>) {
@@ -1287,31 +1287,31 @@ pub mod testing {
         ]
         .concat();
         let entry = [
-            varint(1, 13),
-            bytes(2, &bytes(15, &added)),
-            varint(7, entity.into()),
+            varint(7, 13),
+            bytes(14, &bytes(2, &added)),
+            varint(12, entity.into()),
         ]
         .concat();
         (
-            29899,
-            [varint(2, entity.into()), bytes(12, &entry)].concat(),
+            27029,
+            [varint(6, entity.into()), bytes(1, &entry)].concat(),
         )
     }
 
-    /// `SceneTeamUpdateNotify` (1144), with each avatar's `(entity, embryos, applied)`.
+    /// `SceneTeamUpdateNotify` (6295), with each avatar's `(entity, embryos, applied)`.
     pub fn team_update(
         avatars: &[(u32, &[(u32, &str)], &[(u32, &str)])],
     ) -> (u16, Vec<u8>) {
         let mut body = Vec::new();
         for &(entity, embryos, applied) in avatars {
-            let mut avatar = varint(9, entity.into());
+            let mut avatar = varint(1, entity.into());
             if !embryos.is_empty() {
                 let mut block = Vec::new();
                 for &(id, name) in embryos {
                     let embryo = [varint(1, id.into()), fixed32(2, name_hash(name))].concat();
                     block.extend(bytes(1, &embryo));
                 }
-                avatar.extend(bytes(4, &block));
+                avatar.extend(bytes(3, &block));
             }
             if !applied.is_empty() {
                 let mut sync = varint(1, 1);
@@ -1323,14 +1323,14 @@ pub mod testing {
                     .concat();
                     sync.extend(bytes(3, &entry));
                 }
-                avatar.extend(bytes(8, &sync));
+                avatar.extend(bytes(12, &sync));
             }
-            body.extend(bytes(5, &avatar));
+            body.extend(bytes(10, &avatar));
         }
-        (1144, body)
+        (6295, body)
     }
 
-    /// `SceneEntityAppearNotify` (4469) for one entity and its `applied_abilities`.
+    /// `SceneEntityAppearNotify` (23648) for one entity and its `applied_abilities`.
     pub fn entity_appear(entity: u32, applied: &[(u32, &str)]) -> (u16, Vec<u8>) {
         let mut sync = varint(1, 1);
         for &(instance, name) in applied {
@@ -1342,22 +1342,22 @@ pub mod testing {
             sync.extend(bytes(3, &entry));
         }
         let info = [varint(2, entity.into()), bytes(21, &bytes(1, &sync))].concat();
-        (4469, bytes(2, &info))
+        (23648, bytes(7, &info))
     }
 
-    /// `CombatInvocationsNotify` (5791) reporting an avatar animator state change (`kind = 7`).
+    /// `CombatInvocationsNotify` (4369) reporting an avatar animator state change (`kind = 7`).
     pub fn animator_state(entity: u32) -> (u16, Vec<u8>) {
-        let entry = [varint(6, 7), bytes(8, &varint(1, entity.into()))].concat();
-        (5791, bytes(14, &entry))
+        let entry = [varint(5, 7), bytes(4, &varint(1, entity.into()))].concat();
+        (4369, bytes(11, &entry))
     }
 
-    /// `SceneEntityAppearNotify` (4469) with an explicit `VisionType` (e.g. 3 = `VISION_REPLACE`).
+    /// `SceneEntityAppearNotify` (23648) with an explicit `VisionType` (e.g. 3 = `VISION_REPLACE`).
     pub fn entity_switch(entity: u32, vision: u64) -> (u16, Vec<u8>) {
         let info = varint(2, entity.into());
-        (4469, [bytes(2, &info), varint(9, vision)].concat())
+        (23648, [bytes(7, &info), varint(11, vision)].concat())
     }
 
-    /// `AbilityInvocationsNotify` (4433) adding a modifier (`kind = 1, action = 0`).
+    /// `AbilityInvocationFixedNotify` (6247) adding a modifier (`kind = 1, action = 0`).
     pub fn mod_add(
         entity: u32,
         inst_mod: u32,
@@ -1367,61 +1367,61 @@ pub mod testing {
         parent_ability: Option<&str>,
     ) -> (u16, Vec<u8>) {
         let mut head = [
-            varint(2, mod_local.into()),
-            varint(9, inst_mod.into()),
-            varint(14, inst_ab.into()),
+            varint(1, mod_local.into()),
+            varint(5, inst_mod.into()),
+            varint(7, inst_ab.into()),
         ]
         .concat();
         if let Some(caster) = caster {
-            head.extend(varint(8, caster.into()));
+            head.extend(varint(15, caster.into()));
         }
         let mut data = Vec::new();
         if let Some(parent) = parent_ability {
-            data.extend(bytes(6, &varint(2, name_hash(parent).into())));
+            data.extend(bytes(5, &varint(2, name_hash(parent).into())));
         }
         let entry = [
-            varint(1, 1),
-            bytes(2, &data),
-            bytes(5, &head),
-            varint(7, entity.into()),
+            varint(7, 1),
+            bytes(14, &data),
+            bytes(1, &head),
+            varint(12, entity.into()),
         ]
         .concat();
-        (4433, bytes(14, &entry))
+        (6247, bytes(12, &entry))
     }
 
-    /// `AbilityInvocationsNotify` (4433) removing a modifier (`kind = 1, action = 1`).
+    /// `AbilityInvocationFixedNotify` (6247) removing a modifier (`kind = 1, action = 1`).
     pub fn mod_del(entity: u32, inst_mod: u32) -> (u16, Vec<u8>) {
-        let head = varint(9, inst_mod.into());
-        let data = varint(9, 1);
+        let head = varint(5, inst_mod.into());
+        let data = varint(3, 1);
         let entry = [
-            varint(1, 1),
-            bytes(2, &data),
-            bytes(5, &head),
-            varint(7, entity.into()),
+            varint(7, 1),
+            bytes(14, &data),
+            bytes(1, &head),
+            varint(12, entity.into()),
         ]
         .concat();
-        (4433, bytes(14, &entry))
+        (6247, bytes(12, &entry))
     }
 
-    /// `AbilityInvocationsNotify` (4433) setting a GlobalFloatValue (`kind = 4`).
+    /// `AbilityInvocationFixedNotify` (6247) setting a GlobalFloatValue (`kind = 4`).
     pub fn gfv_set(entity: u32, inst_ab: u32, key: u32, val: f32) -> (u16, Vec<u8>) {
-        let head = varint(14, inst_ab.into());
+        let head = varint(7, inst_ab.into());
         let data = [bytes(1, &varint(2, key.into())), float(3, val)].concat();
         let entry = [
-            varint(1, 4),
-            bytes(2, &data),
-            bytes(5, &head),
-            varint(7, entity.into()),
+            varint(7, 4),
+            bytes(14, &data),
+            bytes(1, &head),
+            varint(12, entity.into()),
         ]
         .concat();
-        (4433, bytes(14, &entry))
+        (6247, bytes(12, &entry))
     }
 
-    /// `AbilityInvocationsNotify` (4433) clearing a GlobalFloatValue (`kind = 7`).
+    /// `AbilityInvocationFixedNotify` (6247) clearing a GlobalFloatValue (`kind = 7`).
     pub fn gfv_clear(entity: u32, key: u32) -> (u16, Vec<u8>) {
         let data = bytes(1, &varint(2, key.into()));
-        let entry = [varint(1, 7), bytes(2, &data), varint(7, entity.into())].concat();
-        (4433, bytes(14, &entry))
+        let entry = [varint(7, 7), bytes(14, &data), varint(12, entity.into())].concat();
+        (6247, bytes(12, &entry))
     }
 
     pub struct HitSpec {
@@ -1457,29 +1457,29 @@ pub mod testing {
 
     pub fn hit(spec: HitSpec) -> (u16, Vec<u8>) {
         let mut attack = [
-            varint(1, spec.attacker.into()),
+            varint(12, spec.attacker.into()),
             varint(2, spec.element),
-            varint(4, spec.target.into()),
+            varint(9, spec.target.into()),
             float(14, spec.damage),
         ]
         .concat();
         if spec.crit {
-            attack.extend(varint(7, 1));
+            attack.extend(varint(6, 1));
         }
         if spec.reaction != 0 {
-            attack.extend(varint(592, spec.reaction.into()));
-            attack.extend(varint(1612, spec.reaction.into()));
+            attack.extend(varint(50, spec.reaction.into()));
+            attack.extend(varint(393, spec.reaction.into()));
         }
         if let Some((caster, instance, local_id)) = spec.ability {
             let identifier = [
-                varint(14, caster.into()),
-                varint(7, instance.into()),
-                varint(8, local_id.into()),
+                varint(5, caster.into()),
+                varint(9, instance.into()),
+                varint(15, local_id.into()),
             ];
-            attack.extend(bytes(13, &identifier.concat()));
+            attack.extend(bytes(10, &identifier.concat()));
         }
         if let Some(event) = spec.anim_event {
-            attack.extend(varint(155, name_hash(event).into()));
+            attack.extend(varint(948, name_hash(event).into()));
         }
         if !spec.contributors.is_empty() {
             let packed: Vec<u8> = spec
@@ -1487,10 +1487,10 @@ pub mod testing {
                 .iter()
                 .flat_map(|entity| varint_bytes((*entity).into()))
                 .collect();
-            attack.extend(bytes(636, &packed));
+            attack.extend(bytes(1339, &packed));
         }
-        let entry = [varint(6, 1), bytes(8, &bytes(12, &attack))].concat();
-        (5791, bytes(14, &entry))
+        let entry = [varint(5, 1), bytes(4, &bytes(10, &attack))].concat();
+        (4369, bytes(11, &entry))
     }
 
     /// Several commands batched the way the client sends its combat traffic.
@@ -1498,10 +1498,10 @@ pub mod testing {
         let body = commands
             .iter()
             .flat_map(|(cmd_id, body)| {
-                bytes(12, &[varint(2, (*cmd_id).into()), bytes(14, body)].concat())
+                bytes(10, &[varint(10, (*cmd_id).into()), bytes(1, body)].concat())
             })
             .collect();
-        (24007, body)
+        (4746, body)
     }
 }
 
@@ -1759,7 +1759,7 @@ mod tests {
         tracker.on_server_command(cmd, &body);
 
         // Compressed / non-protobuf server bytes are ignored cleanly.
-        tracker.on_server_command(24007, &[0x51, 0x9a, 0x30, 0x77, 0xff]);
+        tracker.on_server_command(4746, &[0x51, 0x9a, 0x30, 0x77, 0xff]);
 
         for (caster, instance, name) in [
             (AVATAR, 18, "Avatar_Embryo_Ability"),
