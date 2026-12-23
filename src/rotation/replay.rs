@@ -321,6 +321,10 @@ fn a_recorded_fight_replays_into_the_hits_known_for_it() {
 }
 
 /// Replays a `packet_log` directory (written by `monitor::log_command`) through `Recorder`.
+///
+/// These logs omit handshakes. For consecutive fights known to share a connection,
+/// set `IRMINSUL_REPLAY_SINGLE_CONNECTION=1` to retain the warm tracker across
+/// inventory refreshes before `IRMINSUL_REPLAY_RECORD_FROM`, as the live monitor does.
 #[test]
 #[ignore = "needs a packet_log directory: set IRMINSUL_REPLAY_PACKET_LOG"]
 fn a_packet_log_replays_into_a_v3_recording() {
@@ -335,6 +339,7 @@ fn a_packet_log_replays_into_a_v3_recording() {
     let prefix = std::env::var("IRMINSUL_REPLAY_PREFIX").unwrap_or_default();
     let record_from = std::env::var("IRMINSUL_REPLAY_RECORD_FROM").unwrap_or_default();
     let record_to = std::env::var("IRMINSUL_REPLAY_RECORD_TO").unwrap_or_default();
+    let single_connection = std::env::var("IRMINSUL_REPLAY_SINGLE_CONNECTION").as_deref() == Ok("1");
 
     let mut entries: Vec<_> = fs::read_dir(&dir)
         .unwrap()
@@ -394,8 +399,9 @@ fn a_packet_log_replays_into_a_v3_recording() {
         let top_cmd = make_cmd(cmd_id, raw.clone());
         let mut builds_updated = false;
         if let Some(items) = matches_item_packet(&top_cmd) {
-            // Re-receiving PlayerStoreNotify indicates a new game-server connection.
-            if !recorder.is_recording() {
+            // An inventory refresh is only a proxy for a missing handshake. In particular
+            // it can also occur after changing teams without leaving the connection.
+            if !single_connection && !recorder.is_recording() {
                 recorder.new_connection();
             }
             player_data.process_items(&items);

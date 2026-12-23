@@ -1,6 +1,6 @@
 //! Keeps the events of the fights played, names them for the meter, and writes recordings.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use serde::Serialize;
@@ -32,22 +32,24 @@ pub struct Recorder {
     lost_packets: u64,
 
     events: Vec<(f64, u64, Event)>,
-    /// State-change telemetry (`switch`, `mod`, `gfv`) kept separately from meter `events`/`rows`.
+    /// State and element commands kept separately from meter events and rows.
     telemetry: Vec<(f64, u64, TelemetryEvent)>,
     /// Pre-recording snapshot captured when recording starts or after `clear()`.
     initial: Option<InitialSnapshot>,
+    /// Last recorded state when pausing in the middle of a fight.
+    paused_elements: Option<BTreeSet<ActiveModSnapshot>>,
     /// Monotonic sequence number preserving wire order across `events` and `telemetry`.
     seq: u64,
     /// What each event came to, and its name: made when asked for. Those of the current
     /// connection are made again when it says something that changes them.
     seen: Vec<Seen>,
     rows: Vec<Row>,
-    /// Events before this belong to an earlier connection: its entities are gone, so what
-    /// they came to stays as it was.
+    /// Events before this predate a reconnect or a reused avatar slot. Resolve
+    /// those events before overwriting the entity and keep their original names.
     session_start: usize,
     /// The tracker's revision the current connection's rows were made with.
     built: u64,
-    /// The avatars of the connections that have ended.
+    /// Avatars from ended connections and earlier occupants of reused slots.
     past_avatars: Vec<AvatarFacts>,
     /// Live avatar states of earlier connections kept across a recording.
     past_live_avatars: HashMap<u64, LiveAvatar>,
@@ -73,6 +75,7 @@ impl Recorder {
             events: Vec::new(),
             telemetry: Vec::new(),
             initial: None,
+            paused_elements: None,
             seq: 0,
             seen: Vec::new(),
             rows: Vec::new(),
@@ -113,10 +116,51 @@ impl Recorder {
     /// While not recording, hits and casts are not kept, but entities are still followed so a
     /// later hit can be explained.
     pub fn set_recording(&mut self, recording: bool) {
+        if !recording && self.recording && self.paused_elements.is_none() {
+            self.paused_elements = Some(self.scene_modifiers());
+        }
         if recording && !self.recording && self.events.is_empty() && self.telemetry.is_empty() {
             self.initial = Some(self.tracker.snapshot());
+            self.paused_elements = None;
         }
         self.recording = recording;
+    }
+
+    fn scene_modifiers(&self) -> BTreeSet<ActiveModSnapshot> {
+        self.tracker
+            .snapshot()
+            .mods
+            .into_iter()
+            .filter(|m| matches!(m.caster, Some(Target::Elements(_))))
+            .collect()
+    }
+
+    // Reconcile at the first resumed command. Nothing that started and ended
+    // entirely inside the pause should appear in the recording.
+    fn resume_elements(&mut self, t: f64) {
+        let Some(previous) = self.paused_elements.take() else {
+            return;
+        };
+        let now = self.scene_modifiers();
+        for (act, changes) in [
+            (ModAction::Del, previous.difference(&now)),
+            (ModAction::Add, now.difference(&previous)),
+        ] {
+            for m in changes {
+                self.keep_telemetry(
+                    t,
+                    TelemetryEvent::Mod {
+                        act,
+                        entity_key: m.entity_key,
+                        inst_mod: m.inst_mod,
+                        target: m.target,
+                        ability: m.ability,
+                        mod_local: m.mod_local,
+                        caster: m.caster,
+                    },
+                );
+            }
+        }
     }
 
     pub fn lost_packets(&self) -> u64 {
@@ -146,6 +190,7 @@ impl Recorder {
         self.past_live_avatars.clear();
         self.past_monster_levels.clear();
         self.telemetry.clear();
+        self.paused_elements = None;
         self.initial = if self.recording {
             Some(self.tracker.snapshot())
         } else {
@@ -172,11 +217,69 @@ impl Recorder {
 
     /// A client to server command, with the time it was captured at in seconds.
     pub fn on_command(&mut self, cmd_id: u16, body: &[u8], t: f64) {
-        for item in self.tracker.on_command(cmd_id, body) {
-            match item {
-                Tracked::Event(event) => self.keep(t, event),
-                Tracked::Telemetry(ev) => self.keep_telemetry(t, ev),
+        if self.recording {
+            self.resume_elements(t);
+        }
+        let mut tracked = Vec::new();
+        for (id, message) in self.tracker.client_messages(cmd_id, body) {
+            if let Some(facts) = self.tracker.reinitialized_avatar(id, &message) {
+                let entity = facts.entity as u32;
+                self.replace_avatar(entity, true, t);
+                if let Some((avatar, _)) = meter::identify(&self.table, &facts) {
+                    self.tracker.check_live_avatar(entity, avatar);
+                }
+            } else if let Some((entity, skill)) = self.tracker.cast(id, &message)
+                && let Some(caster) = self.table.caster_of(skill)
+            {
+                if self
+                    .tracker
+                    .skills(entity)
+                    .any(|s| self.table.caster_of(s).is_some_and(|prev| prev != caster))
+                {
+                    // A missed initialization can leave warm skills from a previous
+                    // recording. Let this cast also identify the new fight's early
+                    // hits, unless a cast here already established the old occupant.
+                    if self.recording && !self.events[self.session_start..].iter().any(|(_, _, e)| {
+                        matches!(e, Event::Cast { entity: prev, .. } if *prev == entity)
+                    }) {
+                        self.tracker.forget_skills(entity);
+                    } else {
+                        self.replace_avatar(entity, false, t);
+                    }
+                }
+                self.tracker.check_live_avatar(entity, caster.0);
             }
+            self.tracker.on_single(id, &message, &mut tracked);
+            for item in tracked.drain(..) {
+                match item {
+                    Tracked::Event(event) => self.keep(t, event),
+                    Tracked::Telemetry(ev) => self.keep_telemetry(t, ev),
+                }
+            }
+        }
+    }
+
+    /// Finish naming the old slot before its ability instances can be overwritten.
+    /// As with a reconnect, earlier events keep their original identity even when
+    /// the party changes while the meter is paused.
+    fn replace_avatar(&mut self, entity: u32, initialization: bool, t: f64) {
+        let old = self.tracker.unique(entity);
+        self.refresh();
+        self.session_start = self.events.len();
+        if self
+            .seen
+            .iter()
+            .any(|s| s.who == old || s.contributors.contains(&old))
+        {
+            if let Some(facts) = self.tracker.avatars().into_iter().find(|f| f.entity == old) {
+                self.past_avatars.push(facts);
+            }
+            if let Some(live) = self.tracker.live_avatars().remove(&old) {
+                self.past_live_avatars.insert(old, live);
+            }
+        }
+        if let Some(switch) = self.tracker.replace_avatar(entity, initialization) {
+            self.keep_telemetry(t, switch);
         }
     }
 
@@ -269,7 +372,8 @@ impl Recorder {
     /// game data, so a file stays good when that data is corrected. The names the meter gave
     /// (`who`, `what`) are in it as notes for people. Version 3 adds active-avatar switches,
     /// filtered modifier lifecycle events, deduplicated GlobalFloatValue updates, and an
-    /// optional `initial` snapshot of pre-recording state. Times count from the first event.
+    /// optional `initial` snapshot of pre-recording state. Scene element modifiers and
+    /// hits share a target ID. The reader decides which modifiers are auras.
     pub fn export(&mut self) -> String {
         self.refresh();
         let origin = self
@@ -308,6 +412,7 @@ impl Recorder {
                     item["attacker"] = json!(seen.who);
                     item["damage"] = json!((f64::from(hit.damage) * 10.0).round() / 10.0);
                     item["crit"] = json!(hit.crit);
+                    item["targetId"] = json!(seen.target);
                     item["element"] = json!(hit.element_name());
                     if let Some(reaction) = hit.reaction {
                         item["reaction"] = json!(reaction);
@@ -339,33 +444,52 @@ impl Recorder {
                         "entity": entity,
                     })
                 }
+                TelemetryEvent::Element {
+                    target,
+                    source,
+                    incoming,
+                    existing,
+                    reaction,
+                } => {
+                    let mut item = json!({
+                        "type": "element", "t": seconds(*t),
+                        "targetId": target, "incoming": incoming,
+                    });
+                    if let Some(id) = source {
+                        item["source"] = json!(id);
+                    }
+                    if let Some(previous) = existing {
+                        item["existing"] = json!(previous);
+                    }
+                    if let Some(kind) = reaction {
+                        item["reaction"] = json!(kind);
+                    }
+                    item
+                }
                 TelemetryEvent::Mod {
                     act,
+                    entity_key,
+                    inst_mod,
                     target,
                     ability,
                     mod_local,
                     caster,
-                    ..
                 } => {
-                    if let Some(id) = target.entity() {
-                        entities.insert(id);
-                    }
-                    let mut obj = Map::new();
-                    obj.insert("type".into(), json!("mod"));
-                    obj.insert("t".into(), json!(seconds(*t)));
-                    obj.insert("act".into(), json!(act));
-                    obj.insert("target".into(), json!(target));
-                    obj.insert("ability".into(), json!(ability));
-                    obj.insert("mod".into(), json!(mod_local));
-                    if let Some(caster) = *caster
-                        && caster != *target
-                    {
-                        if let Some(id) = caster.entity() {
-                            entities.insert(id);
-                        }
-                        obj.insert("caster".into(), json!(caster));
-                    }
-                    Value::Object(obj)
+                    let mut item = modifier_json(
+                        &ActiveModSnapshot {
+                            entity_key: *entity_key,
+                            inst_mod: *inst_mod,
+                            target: *target,
+                            ability: *ability,
+                            mod_local: *mod_local,
+                            caster: *caster,
+                        },
+                        &mut entities,
+                    );
+                    item["type"] = json!("mod");
+                    item["t"] = json!(seconds(*t));
+                    item["act"] = json!(act);
+                    item
                 }
                 TelemetryEvent::Gfv {
                     act,
@@ -478,6 +602,7 @@ impl Recorder {
                     .unwrap_or(&self.table.revision),
             ),
             game: self.tracker.game_version(),
+            aura_events: self.tracker.records_auras(),
             avatars,
             party,
             enemy,
@@ -490,6 +615,30 @@ impl Recorder {
 
 fn round_gfv(val: f32) -> f64 {
     (f64::from(val) * 100_000.0).round() / 100_000.0
+}
+
+/// One wire shape for modifiers already active at the start and subsequent changes.
+fn modifier_json(m: &ActiveModSnapshot, entities: &mut HashSet<u64>) -> Value {
+    if let Some(id) = m.target.entity() {
+        entities.insert(id);
+    }
+    let mut item = json!({"target": m.target, "ability": m.ability, "mod": m.mod_local});
+    if m.target == Target::Monster {
+        item["targetId"] = json!(m.entity_key);
+        item["instance"] = json!(m.inst_mod);
+    }
+    if let Some(caster) = m.caster
+        && caster != m.target
+    {
+        if let Some(id) = caster.entity() {
+            entities.insert(id);
+        }
+        if let Target::Elements(instance) = caster {
+            item["sceneInstance"] = json!(instance);
+        }
+        item["caster"] = json!(caster);
+    }
+    item
 }
 
 fn initial_to_json(snapshot: &InitialSnapshot, entities: &mut HashSet<u64>) -> Option<Value> {
@@ -505,24 +654,7 @@ fn initial_to_json(snapshot: &InitialSnapshot, entities: &mut HashSet<u64>) -> O
         let mods: Vec<Value> = snapshot
             .mods
             .iter()
-            .map(|m| {
-                if let Some(id) = m.target.entity() {
-                    entities.insert(id);
-                }
-                let mut item = Map::new();
-                item.insert("target".into(), json!(m.target));
-                item.insert("ability".into(), json!(m.ability));
-                item.insert("mod".into(), json!(m.mod_local));
-                if let Some(caster) = m.caster
-                    && caster != m.target
-                {
-                    if let Some(id) = caster.entity() {
-                        entities.insert(id);
-                    }
-                    item.insert("caster".into(), json!(caster));
-                }
-                Value::Object(item)
-            })
+            .map(|m| modifier_json(m, entities))
             .collect();
         obj.insert("mods".into(), Value::Array(mods));
     }
@@ -572,6 +704,7 @@ impl FoldedInitial {
 
     fn apply(&mut self, event: &TelemetryEvent) {
         match event {
+            TelemetryEvent::Element { .. } => {} // Point observations have no persistent state.
             TelemetryEvent::Switch { entity } => {
                 self.active = Some(*entity);
             }
@@ -651,6 +784,9 @@ struct Export<'a> {
     source: String,
     /// The game version whose traffic it was read as.
     game: &'a str,
+    /// Distinguish an observed empty target from a legacy file with no aura data.
+    #[serde(rename = "auraEvents")]
+    aura_events: bool,
     /// The avatar entities of the events, with what tells which characters they are.
     avatars: Vec<AvatarFacts>,
     /// Party builds (characters, weapons, equipped artifacts) resolved at fight time.
@@ -710,6 +846,166 @@ mod tests {
             anim_event: Some("ATK01"),
             ..HitSpec::by(entity)
         }
+    }
+
+    fn init_abilities(entity: u32, abilities: &[(u32, &str)]) -> (u16, Vec<u8>) {
+        use super::super::wire::Message;
+        use super::super::wire::build::{bytes, varint};
+
+        let mut body = varint(6, entity.into());
+        for &(instance, name) in abilities {
+            let (_, entry) = announce(entity, instance, name);
+            body.extend(bytes(1, Message::parse(&entry).unwrap().bytes(1).unwrap()));
+        }
+        (27029, body)
+    }
+
+    #[test]
+    fn local_party_slot_is_reinitialized_between_fights_on_one_connection() {
+        use super::super::builds::StoredAvatar;
+        use crate::good::TalentLevel;
+
+        let mut recorder = recorder();
+        let slot = 0x0800_0008;
+        for (avatar, skill, ability) in [
+            (SANDRONE, 11331, "Avatar_MarionetteNew_ElementalArt"),
+            (10000143, 11431, "Avatar_Vesna_ElementalBurst"),
+            (10000149, 11492, "Avatar_Anastasya_ElementalArt_Hold"),
+        ] {
+            recorder.player_builds.avatars.insert(
+                avatar,
+                StoredAvatar {
+                    depot: 0,
+                    level: 90,
+                    ascension: 6,
+                    constellation: 0,
+                    talent: TalentLevel {
+                        auto: 1,
+                        skill: 8,
+                        burst: 8,
+                    },
+                    equip_guids: vec![],
+                    is_trial: false,
+                },
+            );
+            recorder.set_recording(false);
+            recorder.clear();
+            feed(
+                &mut recorder,
+                0.0,
+                init_abilities(slot, &[(11, ability), (12, &format!("Other_{skill}"))]),
+            );
+            recorder.set_recording(true);
+            feed(&mut recorder, 1.0, cast(slot, skill));
+            feed(&mut recorder, 1.1, hit(normal(slot)));
+            assert!(recorder.rows().iter().all(|row| row.avatar == avatar));
+            let export: Value = serde_json::from_str(&recorder.export()).unwrap();
+            assert_eq!(export["party"].as_array().unwrap().len(), 1);
+            assert_eq!(export["party"][0]["avatar"], avatar);
+            assert_eq!(export["avatars"].as_array().unwrap().len(), 1);
+            assert_eq!(export["avatars"][0]["skills"], json!([skill]));
+            assert_eq!(
+                export["avatars"][0]["abilities"].as_array().unwrap().len(),
+                2
+            );
+            assert!(export.get("initial").is_none());
+            // These have no matching entry in the next, shorter initialization.
+            feed(&mut recorder, 2.0, announce(slot, 77, "PreviousAvatarOnly"));
+            feed(&mut recorder, 2.0, gfv_set(slot, 77, 12, 3.0));
+            feed(&mut recorder, 2.0, mod_add(slot, 23, 77, 0, None, None));
+        }
+    }
+
+    #[test]
+    fn replacement_in_a_union_preserves_history_and_switches_the_active_slot() {
+        let mut recorder = recorder();
+        let slot = ZIBAI_ENTITY;
+        feed(&mut recorder, 0.0, animator_state(slot));
+        feed(
+            &mut recorder,
+            0.1,
+            init_abilities(
+                slot,
+                &[
+                    (11, "Avatar_Zibai_ElementalArt"),
+                    (12, "Avatar_Zibai_ElementalArt_Extra"),
+                ],
+            ),
+        );
+        feed(&mut recorder, 0.2, cast(slot, 11261));
+        feed(
+            &mut recorder,
+            1.0,
+            union(&[
+                hit(normal(slot)),
+                init_abilities(
+                    slot,
+                    &[
+                        (11, "Avatar_Linnea_ElementalArt"),
+                        (12, "Avatar_Linnea_ElementalBurst"),
+                    ],
+                ),
+                // No cast: the old skills must be gone before the new avatar hits.
+                hit(normal(slot)),
+            ]),
+        );
+        let rows = hits(&mut recorder);
+        assert_eq!((rows[0].avatar, rows[1].avatar), (ZIBAI, LINNEA));
+        let export: Value = serde_json::from_str(&recorder.export()).unwrap();
+        let old = &export["events"][1]["attacker"];
+        let new = &export["events"][3]["attacker"];
+        assert_eq!(export["avatars"].as_array().unwrap().len(), 2);
+        assert_ne!(old, new);
+        assert_eq!(export["events"][2]["type"], "switch");
+        assert_eq!(export["events"][2]["entity"], *new);
+        assert_eq!(export["initial"]["active"], *old);
+        assert_eq!(export["avatars"][0]["skills"], json!([11261]));
+        assert_eq!(export["avatars"][1]["skills"], json!([]));
+    }
+
+    #[test]
+    fn partial_updates_and_repeated_initialization_preserve_the_warm_avatar() {
+        let mut recorder = recorder();
+        let slot = ZIBAI_ENTITY;
+        let batch = init_abilities(slot, &[(11, "First"), (12, "Second")]);
+        feed(&mut recorder, 0.0, batch.clone());
+        feed(&mut recorder, 0.1, cast(slot, 11261));
+        feed(&mut recorder, 0.2, gfv_set(slot, 12, 10, 4.0));
+        feed(&mut recorder, 0.3, batch);
+        feed(&mut recorder, 0.4, announce(slot, 11, "Updated"));
+        recorder.clear();
+        feed(&mut recorder, 1.0, hit(normal(slot)));
+        assert_eq!(hits(&mut recorder)[0].avatar, ZIBAI);
+        let export: Value = serde_json::from_str(&recorder.export()).unwrap();
+        assert_eq!(export["avatars"][0]["entity"], slot);
+        assert_eq!(export["avatars"][0]["skills"], json!([11261]));
+        assert_eq!(export["initial"]["gfvs"][0]["val"], 4.0);
+    }
+
+    #[test]
+    fn a_conflicting_cast_recovers_without_the_initialization_command() {
+        use super::super::wire::build::{bytes, varint};
+
+        let mut data = Data::built_in().unwrap();
+        data.profile.ability_invoke.init_cmd = 0;
+        let mut recorder = Recorder::with(data);
+        let slot = ZIBAI_ENTITY;
+        let old = [varint(1, 1), varint(2, ZIBAI.into())].concat();
+        let info = bytes(10, &old);
+        let team_avatar = [varint(1, slot.into()), bytes(5, &info)].concat();
+        recorder.on_server_command(6295, &bytes(10, &team_avatar), 0.0);
+        feed(&mut recorder, 0.1, cast(slot, 11261));
+        recorder.clear();
+        feed(&mut recorder, 0.9, hit(normal(slot)));
+        assert_eq!(hits(&mut recorder)[0].avatar, ZIBAI);
+        feed(&mut recorder, 1.0, cast(slot, 11301));
+        feed(&mut recorder, 1.1, cast(slot, 11302));
+        feed(&mut recorder, 1.2, hit(normal(slot)));
+        let export: Value = serde_json::from_str(&recorder.export()).unwrap();
+        assert!(hits(&mut recorder).iter().all(|row| row.avatar == LINNEA));
+        assert_eq!(export["avatars"][0]["skills"], json!([11301, 11302]));
+        // No stored build is available. The old Zibai build must not reappear.
+        assert!(export.get("party").is_none());
     }
 
     #[test]
@@ -1122,6 +1418,210 @@ mod tests {
     }
 
     #[test]
+    fn monster_auras_follow_each_target_in_wire_order_and_survive_a_clear() {
+        let mut recorder = Recorder::with(Data::built_in().unwrap());
+        let elements = Some(0x9810_0001);
+        let other = MONSTER + 1;
+        let strike = |target| {
+            hit(HitSpec {
+                target,
+                ..normal(ZIBAI_ENTITY)
+            })
+        };
+
+        recorder.set_recording(false);
+        feed(
+            &mut recorder,
+            0.1,
+            mod_add(MONSTER, 7, 12, 0, elements, None),
+        );
+        recorder.set_recording(true);
+        recorder.clear();
+        feed(
+            &mut recorder,
+            1.0,
+            union(&[
+                strike(MONSTER),
+                mod_add(MONSTER, 8, 17, 0, elements, None),
+                strike(MONSTER),
+                strike(other),
+                mod_add(other, 7, 17, 0, elements, None),
+                mod_del(MONSTER, 7),
+                strike(MONSTER),
+                strike(other),
+                mod_del(MONSTER, 8),
+                strike(MONSTER),
+            ]),
+        );
+        recorder.new_connection();
+        feed(&mut recorder, 2.0, strike(other));
+
+        let export: Value = serde_json::from_str(&recorder.export()).unwrap();
+        assert_eq!(export["auraEvents"], true);
+        assert_eq!(
+            export["initial"]["mods"],
+            json!([{
+                "target": "monster", "targetId": MONSTER, "instance": 7,
+                "ability": 0, "mod": 0, "caster": "elements", "sceneInstance": 12
+            }])
+        );
+        let rows = export["events"].as_array().unwrap();
+        assert_eq!(rows.len(), 11);
+        assert_eq!(rows[0]["targetId"], MONSTER);
+        assert_eq!(
+            rows[1],
+            json!({
+                "type": "mod", "t": 0.0, "act": "add", "target": "monster",
+                "targetId": MONSTER, "instance": 8, "ability": 0, "mod": 0,
+                "caster": "elements", "sceneInstance": 17
+            })
+        );
+        assert_eq!(rows[2]["targetId"], MONSTER);
+        assert_eq!(rows[3]["targetId"], other);
+        assert_eq!(rows[4]["targetId"], other);
+        assert_eq!(rows[4]["instance"], 7);
+        assert_eq!(rows[5]["targetId"], MONSTER);
+        assert_eq!(rows[5]["instance"], 7);
+        assert_eq!(rows[5]["act"], "del");
+        assert_eq!(rows[8]["instance"], 8);
+        assert_eq!(rows[8]["act"], "del");
+        assert_ne!(rows[10]["targetId"], rows[3]["targetId"]);
+        assert!(
+            rows.iter()
+                .all(|r| r.get("cryoAura").is_none() && r.get("frozenAura").is_none())
+        );
+    }
+
+    #[test]
+    fn paused_scene_modifiers_are_reconciled_before_the_next_hit() {
+        let mut recorder = recorder();
+        let elements = Some(0x9810_0001);
+        feed(
+            &mut recorder,
+            0.1,
+            mod_add(MONSTER, 7, 12, 0, elements, None),
+        );
+        feed(&mut recorder, 1.0, hit(normal(ZIBAI_ENTITY)));
+        recorder.set_recording(false);
+        feed(&mut recorder, 2.0, mod_del(MONSTER, 7));
+        feed(
+            &mut recorder,
+            2.1,
+            mod_add(MONSTER, 8, 24, 0, elements, None),
+        );
+        feed(&mut recorder, 2.2, mod_del(MONSTER, 8));
+        feed(
+            &mut recorder,
+            2.3,
+            mod_add(MONSTER, 7, 23, 0, elements, None),
+        );
+        recorder.set_recording(true);
+        feed(&mut recorder, 3.0, hit(normal(ZIBAI_ENTITY)));
+        let export: Value = serde_json::from_str(&recorder.export()).unwrap();
+        assert_eq!(export["initial"]["mods"][0]["sceneInstance"], 12);
+        let rows = export["events"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1]["act"], "del");
+        assert_eq!(rows[1]["sceneInstance"], 12);
+        assert_eq!(rows[2]["act"], "add");
+        assert_eq!(rows[2]["sceneInstance"], 23);
+        assert_eq!(rows[2]["t"], rows[3]["t"]);
+    }
+
+    #[test]
+    fn a_new_local_stage_can_reuse_a_monster_without_an_aura_remove() {
+        let mut recorder = Recorder::with(Data::built_in().unwrap());
+        let team = 0x4800_0001;
+        feed(
+            &mut recorder,
+            0.1,
+            mod_add(MONSTER, 7, 12, 0, Some(0x9810_0001), None),
+        );
+        feed(&mut recorder, 0.2, init_abilities(team, &[(13, "Partial")]));
+        feed(&mut recorder, 0.3, hit(normal(ZIBAI_ENTITY)));
+        feed(
+            &mut recorder,
+            0.4,
+            init_abilities(team, &[(1, "First"), (2, "Second")]),
+        );
+        feed(&mut recorder, 0.5, hit(normal(ZIBAI_ENTITY)));
+        let export: Value = serde_json::from_str(&recorder.export()).unwrap();
+        assert_eq!(export["initial"]["mods"][0]["instance"], 7);
+        assert_eq!(export["events"][0]["type"], "hit");
+        assert_eq!(export["events"][1]["act"], "del");
+        assert_eq!(export["events"][1]["instance"], 7);
+        assert_eq!(export["events"][2]["type"], "hit");
+    }
+
+    #[test]
+    fn unknown_scene_modifiers_and_reused_instances_survive_export() {
+        let mut recorder = recorder();
+        let effect = |id| mod_add(MONSTER, id, 99, 0, Some(0x9810_0001), Some("Unknown"));
+        feed(
+            &mut recorder,
+            1.0,
+            union(&[
+                hit(normal(ZIBAI_ENTITY)),
+                effect(1),
+                effect(2),
+                mod_del(MONSTER, 1),
+                hit(normal(ZIBAI_ENTITY)),
+                mod_add(MONSTER, 2, 12, 9, Some(0x9810_0001), Some("Other")),
+                mod_add(MONSTER, 2, 12, 0, Some(MONSTER), Some("Untracked")),
+                hit(normal(ZIBAI_ENTITY)),
+            ]),
+        );
+        let export: Value = serde_json::from_str(&recorder.export()).unwrap();
+        let events = export["events"].as_array().unwrap();
+        assert_eq!(events.len(), 9);
+        assert_eq!(events[1]["ability"], name_hash("Unknown"));
+        assert_eq!(events[1]["sceneInstance"], 99);
+        assert_eq!(events[3]["act"], "del");
+        assert_eq!(events[3]["instance"], 1);
+        assert_eq!(events[5]["act"], "del");
+        assert_eq!(events[5]["instance"], 2);
+        assert_eq!(events[6]["ability"], name_hash("Other"));
+        assert_eq!(events[6]["mod"], 9);
+        assert_eq!(events[7]["act"], "del");
+        assert_eq!(events[7]["mod"], 9);
+        assert!(recorder.tracker.snapshot().mods.is_empty());
+    }
+
+    #[test]
+    fn element_applications_preserve_numeric_ids_without_fabricating_aura_changes() {
+        use super::super::wire::build::{bytes, varint};
+
+        let mut recorder = recorder();
+        for element in 1..=9 {
+            let data = [
+                varint(7, element),
+                varint(2, 5),
+                varint(9, 43),
+                varint(10, ZIBAI_ENTITY.into()),
+            ]
+            .concat();
+            let entry = [varint(7, 20), bytes(14, &data), varint(12, MONSTER.into())].concat();
+            feed(&mut recorder, 1.0, (6247, bytes(12, &entry)));
+        }
+        feed(&mut recorder, 1.0, hit(normal(ZIBAI_ENTITY)));
+        let export: Value = serde_json::from_str(&recorder.export()).unwrap();
+        let rows = export["events"].as_array().unwrap();
+        assert_eq!(rows.len(), 10);
+        for (i, row) in rows[..9].iter().enumerate() {
+            assert_eq!(
+                row,
+                &json!({
+                    "type": "element", "t": 0.0, "targetId": MONSTER,
+                    "incoming": i + 1, "existing": 5, "reaction": 43, "source": ZIBAI_ENTITY
+                })
+            );
+        }
+        assert_eq!(rows[9]["type"], "hit");
+        assert_eq!(recorder.rows().len(), 1);
+        assert!(recorder.tracker.snapshot().mods.is_empty());
+    }
+
+    #[test]
     fn a_recording_says_only_what_the_game_said() {
         let mut recorder = recorder();
         feed(&mut recorder, 5.0, cast(ZIBAI_ENTITY, 11262));
@@ -1171,12 +1671,15 @@ mod tests {
             json!([
                 {"type": "cast", "t": 0.0, "entity": entity, "skill": 11262, "who": "Zibai"},
                 {"type": "hit", "t": 1.25, "attacker": entity, "damage": 79288.1, "crit": true,
+                 "targetId": MONSTER,
                  "element": "Geo", "ability": name_hash("Avatar_Zibai_ElementalArt_Extra"),
                  "local": 35371, "who": "Zibai", "what": "Spirit Steed's Stride 1-Hit DMG"},
                 {"type": "hit", "t": 2.0, "attacker": entity, "damage": 1000.0, "crit": false,
+                 "targetId": MONSTER,
                  "element": "Geo", "gadget": LINNEA_SUMMON_CONFIG, "instance": 3, "local": 163851,
                  "contributors": [entity], "who": "Zibai", "what": summoned},
                 {"type": "hit", "t": 3.0, "attacker": entity, "damage": 1000.0, "crit": true,
+                 "targetId": MONSTER,
                  "element": "Geo", "who": "Zibai", "what": "Unknown hit"},
             ])
         );

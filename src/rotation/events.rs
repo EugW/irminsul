@@ -185,13 +185,15 @@ pub enum Target {
     Entity(u64),
     Team,
     Monster,
+    /// The scene's elements entity, carrying its one-based ability instance.
+    Elements(u32),
 }
 
 impl Target {
     pub fn entity(self) -> Option<u64> {
         match self {
             Self::Entity(id) => Some(id),
-            Self::Team | Self::Monster => None,
+            Self::Team | Self::Monster | Self::Elements(_) => None,
         }
     }
 }
@@ -202,6 +204,7 @@ impl Serialize for Target {
             Self::Entity(id) => serializer.serialize_u64(id),
             Self::Team => serializer.serialize_str("team"),
             Self::Monster => serializer.serialize_str("monster"),
+            Self::Elements(_) => serializer.serialize_str("elements"),
         }
     }
 }
@@ -225,6 +228,14 @@ pub enum GfvAction {
 pub enum TelemetryEvent {
     Switch {
         entity: u64,
+    },
+    /// An application or reaction is an observation, not necessarily a persistent aura.
+    Element {
+        target: u64,
+        source: Option<u64>,
+        incoming: u32,
+        existing: Option<u32>,
+        reaction: Option<u32>,
     },
     Mod {
         act: ModAction,
@@ -252,7 +263,7 @@ pub enum Tracked {
     Telemetry(TelemetryEvent),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ActiveModSnapshot {
     pub entity_key: u64,
     pub inst_mod: u32,
@@ -313,8 +324,10 @@ pub struct AvatarFacts {
 /// Follows the client's combat commands of one connection at a time.
 pub struct Tracker {
     profile: Profile,
-    /// Counts the connections.
+    /// Connection prefix, plus fresh prefixes for avatar slots reused within it.
     session: u32,
+    generation: u32,
+    avatar_generations: HashMap<u32, u32>,
     /// Summon or projectile entity -> (gadget id, the entity that created it).
     gadgets: HashMap<u32, (u32, u32)>,
     /// (entity, ability number) -> hash of the ability's name, as the entity announced it.
@@ -348,6 +361,8 @@ impl Tracker {
         Self {
             profile,
             session: 0,
+            generation: 0,
+            avatar_generations: HashMap::new(),
             gadgets: HashMap::new(),
             abilities: HashMap::new(),
             skills: HashMap::new(),
@@ -372,6 +387,16 @@ impl Tracker {
         self.profile = profile;
     }
 
+    pub fn records_auras(&self) -> bool {
+        let invoke = &self.profile.ability_invoke;
+        invoke.mod_change != 0
+            && invoke.mod_action != 0
+            && invoke.head != 0
+            && invoke.head_caster != 0
+            && invoke.head_inst_mod != 0
+            && (invoke.mod_parent != 0 || invoke.head_inst_ab != 0)
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -382,7 +407,9 @@ impl Tracker {
 
     /// The game connected anew: its entity ids start over.
     pub fn new_connection(&mut self) {
-        self.session += 1;
+        self.generation += 1;
+        self.session = self.generation;
+        self.avatar_generations.clear();
         self.gadgets.clear();
         self.abilities.clear();
         self.skills.clear();
@@ -489,29 +516,111 @@ impl Tracker {
         }
     }
 
-    /// A client to server command. Returns casts, hits, and state telemetry in wire order.
-    pub fn on_command(&mut self, cmd_id: u16, body: &[u8]) -> Vec<Tracked> {
-        let mut tracked = Vec::new();
-        let Some(message) = Message::parse(body) else {
-            return tracked;
-        };
-        if cmd_id != self.profile.union.cmd {
-            self.on_single(cmd_id, &message, &mut tracked);
-            return tracked;
-        }
+    /// Visit each client command separately, preserving order across slot replacements.
+    pub fn client_messages<'a>(
+        &self,
+        cmd_id: u16,
+        body: &'a [u8],
+    ) -> impl Iterator<Item = (u16, Message<'a>)> + use<'a> {
+        self.unpack_union(cmd_id, body)
+            .into_iter()
+            .flatten()
+            .chain((cmd_id != self.profile.union.cmd).then_some((cmd_id, body)))
+            .filter_map(|(id, bytes)| Some((id, Message::parse(bytes)?)))
+    }
 
-        let union = self.profile.union.clone();
-        for entry in message.messages(union.entry) {
-            let cmd_id = entry
-                .varint(union.cmd_id)
-                .and_then(|id| u16::try_from(id).ok());
-            // The body is absent when the wrapped command is empty.
-            let body = Message::parse(entry.bytes(union.body).unwrap_or(&[]));
-            if let (Some(cmd_id), Some(message)) = (cmd_id, body) {
-                self.on_single(cmd_id, &message, &mut tracked);
-            }
+    #[cfg(test)]
+    fn on_command(&mut self, cmd_id: u16, body: &[u8]) -> Vec<Tracked> {
+        let mut tracked = Vec::new();
+        for (cmd_id, message) in self.client_messages(cmd_id, body) {
+            self.on_single(cmd_id, &message, &mut tracked);
         }
         tracked
+    }
+
+    /// Reused local combat slots receive a new ability initialization without a reconnect.
+    /// Require conflicting assignments to distinct instances, so a partial announcement,
+    /// a retransmission or an ordinary ability change does not wipe a warm avatar.
+    pub fn reinitialized_avatar(&self, cmd_id: u16, message: &Message) -> Option<AvatarFacts> {
+        let invoke = &self.profile.ability_invoke;
+        if invoke.init_cmd == 0 || cmd_id != invoke.init_cmd {
+            return None;
+        }
+        let entity = message.uint32(invoke.init_entity)?;
+        if entity_type(entity) != ENTITY_AVATAR {
+            return None;
+        }
+        let mut changed = HashSet::new();
+        let mut abilities = BTreeSet::new();
+        for entry in message.messages(*invoke.lists.get(&cmd_id)?) {
+            if entry.uint32(invoke.entity) == Some(entity)
+                && entry.varint(invoke.kind) == Some(invoke.add_ability)
+                && let Some((instance, name)) = self.added_ability(&entry)
+            {
+                abilities.insert(name);
+                if self
+                    .abilities
+                    .get(&(entity, instance))
+                    .is_some_and(|old| *old != name)
+                {
+                    changed.insert(instance);
+                }
+            }
+        }
+        (changed.len() >= 2).then(|| AvatarFacts {
+            entity: self.unique(entity),
+            skills: Vec::new(),
+            abilities: abilities.into_iter().collect(),
+        })
+    }
+
+    pub fn cast(&self, cmd_id: u16, message: &Message) -> Option<(u32, u32)> {
+        let cast = &self.profile.skill_cast;
+        if cmd_id != cast.cmd {
+            return None;
+        }
+        Some((message.uint32(cast.caster)?, message.uint32(cast.skill)?))
+    }
+
+    pub fn skills(&self, entity: u32) -> impl Iterator<Item = u32> + '_ {
+        self.skills.get(&entity).into_iter().flatten().copied()
+    }
+
+    pub fn forget_skills(&mut self, entity: u32) {
+        self.skills.remove(&entity);
+        self.revision += 1;
+    }
+
+    /// A lobby slot can outlive its occupant. Never graft that avatar's live
+    /// equipment onto a different character's cast.
+    pub fn check_live_avatar(&mut self, entity: u32, avatar: u32) {
+        if self
+            .live_avatars
+            .get(&entity)
+            .is_some_and(|live| live.avatar != avatar)
+        {
+            self.live_avatars.remove(&entity);
+        }
+    }
+
+    /// Begin a new occupant. A cast can prove a change even if the initialization
+    /// packet was missed. In that case the new occupant may already have announced
+    /// abilities, so keep the instance map.
+    pub fn replace_avatar(&mut self, entity: u32, initialization: bool) -> Option<TelemetryEvent> {
+        let old = Target::Entity(self.unique(entity));
+        self.generation += 1;
+        self.avatar_generations.insert(entity, self.generation);
+        self.forget_skills(entity);
+        if initialization {
+            self.abilities.retain(|&(owner, _), _| owner != entity);
+        }
+        self.active_mods
+            .retain(|_, m| m.target != old && m.caster != Some(old));
+        self.gfv_state.retain(|&(owner, _, _), _| owner != entity);
+        self.gadgets.retain(|_, (_, owner)| *owner != entity);
+        (self.active_avatar == Some(entity)).then(|| TelemetryEvent::Switch {
+            entity: self.unique(entity),
+        })
     }
 
     /// A server to client command: learns avatar abilities the server synced directly (when the
@@ -669,6 +778,7 @@ impl Tracker {
         let level = read_entity_level(info, server.entity_props).or_else(|| {
             self.live_avatars
                 .get(&entity)
+                .filter(|prev| prev.avatar == avatar_id && prev.uid == uid)
                 .and_then(|prev| prev.level)
         });
         let weapon = avatar_msg.message(8).and_then(|w| parse_scene_weapon(&w));
@@ -722,11 +832,10 @@ impl Tracker {
         }
     }
 
-    fn on_single(&mut self, cmd_id: u16, message: &Message, tracked: &mut Vec<Tracked>) {
+    pub fn on_single(&mut self, cmd_id: u16, message: &Message, tracked: &mut Vec<Tracked>) {
         let profile = &self.profile;
         if cmd_id == profile.skill_cast.cmd {
-            let (caster, skill) = (profile.skill_cast.caster, profile.skill_cast.skill);
-            if let (Some(entity), Some(skill)) = (message.uint32(caster), message.uint32(skill)) {
+            if let Some((entity, skill)) = self.cast(cmd_id, message) {
                 if self.skills.entry(entity).or_default().insert(skill) {
                     self.revision += 1;
                 }
@@ -753,6 +862,33 @@ impl Tracker {
             }
         } else if let Some(&field) = profile.ability_invoke.lists.get(&cmd_id) {
             let entries: Vec<_> = message.messages(field).collect();
+            // Local stages can reuse a monster ID without removing its last
+            // aura. Their team initialization rebuilds the ability list from
+            // instance 1. Empty syncs and partial updates must leave it alone.
+            let invoke = &profile.ability_invoke;
+            if cmd_id == invoke.init_cmd
+                && let Some(team) = message.uint32(invoke.init_entity)
+                && entity_type(team) == ENTITY_TEAM
+                && entries.len() >= 2
+                && entries.iter().enumerate().all(|(index, entry)| {
+                    entry.uint32(invoke.entity) == Some(team)
+                        && entry.varint(invoke.kind) == Some(invoke.add_ability)
+                        && self
+                            .added_ability(entry)
+                            .is_some_and(|(id, _)| id as usize == index + 1)
+                })
+            {
+                let mut ended: Vec<_> = self
+                    .active_mods
+                    .iter()
+                    .filter(|(_, m)| matches!(m.caster, Some(Target::Elements(_))))
+                    .map(|(&key, _)| key)
+                    .collect();
+                ended.sort_unstable();
+                for (monster, instance) in ended {
+                    self.remove_modifier(monster, instance, tracked);
+                }
+            }
             for entry in entries {
                 self.on_ability_invoke(&entry, tracked);
             }
@@ -859,6 +995,13 @@ impl Tracker {
         }
     }
 
+    fn added_ability(&self, entry: &Message) -> Option<(u32, u32)> {
+        let invoke = &self.profile.ability_invoke;
+        let added = entry.message(invoke.data)?.message(invoke.added)?;
+        let name = added.message(invoke.added_name)?.uint32(invoke.name_hash)?;
+        Some((added.uint32(invoke.added_instance)?, name))
+    }
+
     fn on_ability_invoke(&mut self, entry: &Message, tracked: &mut Vec<Tracked>) {
         let invoke = &self.profile.ability_invoke;
         let Some(kind) = entry.varint(invoke.kind) else {
@@ -869,25 +1012,43 @@ impl Tracker {
         };
 
         if kind == invoke.add_ability {
-            let Some(added) = entry
-                .message(invoke.data)
-                .and_then(|data| data.message(invoke.added))
-            else {
-                return;
-            };
-            let name = added
-                .message(invoke.added_name)
-                .and_then(|name| name.uint32(invoke.name_hash));
-            let (Some(name), Some(instance)) = (name, added.uint32(invoke.added_instance)) else {
+            let Some((instance, name)) = self.added_ability(entry) else {
                 return;
             };
             self.record_ability(entity, instance, name);
         } else if invoke.mod_change != 0 && kind == invoke.mod_change {
             self.on_modifier_change(entity, entry, tracked);
+        } else if kind == invoke.element_apply
+            && invoke.element_apply != 0
+            && entity_type(entity) == ENTITY_MONSTER
+            && let Some(data) = entry.message(invoke.data)
+            && let Some(incoming) = data.uint32(invoke.element_incoming)
+        {
+            tracked.push(Tracked::Telemetry(TelemetryEvent::Element {
+                target: self.unique(entity),
+                source: data.uint32(invoke.element_source).map(|id| self.unique(id)),
+                incoming,
+                existing: data.uint32(invoke.element_existing),
+                reaction: data.uint32(invoke.element_reaction),
+            }));
         } else if invoke.gfv_set != 0 && kind == invoke.gfv_set {
             self.on_gfv_set(entity, entry, tracked);
         } else if invoke.gfv_clear != 0 && kind == invoke.gfv_clear {
             self.on_gfv_clear(entity, entry, tracked);
+        }
+    }
+
+    fn remove_modifier(&mut self, entity: u32, inst_mod: u32, tracked: &mut Vec<Tracked>) {
+        if let Some(old) = self.active_mods.remove(&(entity, inst_mod)) {
+            tracked.push(Tracked::Telemetry(TelemetryEvent::Mod {
+                act: ModAction::Del,
+                entity_key: self.unique(entity),
+                inst_mod,
+                target: old.target,
+                ability: old.ability,
+                mod_local: old.mod_local,
+                caster: old.caster,
+            }));
         }
     }
 
@@ -910,18 +1071,7 @@ impl Tracker {
             .unwrap_or(0);
 
         if is_del {
-            let Some(old) = self.active_mods.remove(&(entity, inst_mod)) else {
-                return;
-            };
-            tracked.push(Tracked::Telemetry(TelemetryEvent::Mod {
-                act: ModAction::Del,
-                entity_key: self.unique(entity),
-                inst_mod,
-                target: old.target,
-                ability: old.ability,
-                mod_local: old.mod_local,
-                caster: old.caster,
-            }));
+            self.remove_modifier(entity, inst_mod, tracked);
             return;
         }
 
@@ -969,18 +1119,31 @@ impl Tracker {
             .filter(|&hash| hash != 0);
 
         let caster_owner = self.owner(caster);
-        let Some(ability) = parent_hash
-            .or_else(|| self.abilities.get(&(caster, inst_ab)).copied())
-            .or_else(|| self.abilities.get(&(entity, inst_ab)).copied())
-            .or_else(|| self.abilities.get(&(caster_owner, inst_ab)).copied())
-        else {
-            return;
-        };
-
         let caster_target = match entity_type(caster_owner) {
             ENTITY_AVATAR => Some(Target::Entity(self.unique(caster_owner))),
             ENTITY_TEAM => Some(Target::Team),
+            ENTITY_ELEMENTS if entity_type(entity) == ENTITY_MONSTER && inst_mod != 0 => {
+                Some(Target::Elements(inst_ab))
+            }
             _ => None,
+        };
+        // A monster can reuse a modifier slot without a delete, even for an
+        // unrelated modifier we will not export. End the previous lifetime first.
+        if entity_type(entity) == ENTITY_MONSTER && inst_mod != 0 {
+            self.remove_modifier(entity, inst_mod, tracked);
+        }
+        let ability = if matches!(caster_target, Some(Target::Elements(_))) {
+            // Scene abilities need no announcement. Preserve even unknown instances
+            // and nonzero local indices so the site can resolve them later.
+            parent_hash.unwrap_or(0)
+        } else if let Some(hash) = parent_hash
+            .or_else(|| self.abilities.get(&(caster, inst_ab)).copied())
+            .or_else(|| self.abilities.get(&(entity, inst_ab)).copied())
+            .or_else(|| self.abilities.get(&(caster_owner, inst_ab)).copied())
+        {
+            hash
+        } else {
+            return;
         };
         let target = match entity_type(entity) {
             ENTITY_AVATAR => Target::Entity(self.unique(entity)),
@@ -1112,8 +1275,13 @@ impl Tracker {
     }
 
     /// An entity's id in the recording: a connection's ids start over with the next.
-    fn unique(&self, entity: u32) -> u64 {
-        u64::from(self.session) << 32 | u64::from(entity)
+    pub fn unique(&self, entity: u32) -> u64 {
+        let generation = self
+            .avatar_generations
+            .get(&entity)
+            .copied()
+            .unwrap_or(self.session);
+        u64::from(generation) << 32 | u64::from(entity)
     }
 
     /// An event of the current connection, with what the connection has said so far.

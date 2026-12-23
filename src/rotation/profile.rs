@@ -91,6 +91,11 @@ pub struct AbilityInvoke {
     pub cmd: u16,
     pub entry: u32,
     pub lists: HashMap<u16, u32>,
+    /// Full client ability initialization and its owning entity, when known.
+    #[serde(default)]
+    pub init_cmd: u16,
+    #[serde(default)]
+    pub init_entity: u32,
     pub kind: u32,
     pub data: u32,
     #[serde(default)]
@@ -109,6 +114,17 @@ pub struct AbilityInvoke {
     pub mod_remove: u64,
     #[serde(default)]
     pub mod_parent: u32,
+    /// Element application on a target. Leave the game's IDs for the reader to interpret.
+    #[serde(default)]
+    pub element_apply: u64,
+    #[serde(default)]
+    pub element_source: u32,
+    #[serde(default)]
+    pub element_incoming: u32,
+    #[serde(default)]
+    pub element_existing: u32,
+    #[serde(default)]
+    pub element_reaction: u32,
     #[serde(default)]
     pub mod_local: u32,
     #[serde(default)]
